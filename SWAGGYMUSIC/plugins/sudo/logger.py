@@ -18,7 +18,6 @@ from SWAGGYMUSIC.utils.decorators.language import language
 
 
 @app.on_message(filters.command(["logger"]) & SUDOERS)
-@language
 async def logger_command(client, message: Message, _):
     """Toggle the master activity-log switch (is_on_off(2) / mongodb.onoffper).
 
