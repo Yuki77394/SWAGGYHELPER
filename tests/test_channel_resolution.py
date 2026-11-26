@@ -30,6 +30,11 @@ from pyrogram.errors import (
     PeerIdInvalid,
     UsernameNotOccupied,
 )
+from pyrogram.raw.types import (
+    Channel as RawChannel,
+    ChatInvite,
+    ChatInviteAlready,
+)
 
 import SWAGGYMUSIC.utils.channel_resolution as cr
 from SWAGGYMUSIC.utils.channel_resolution import (
@@ -42,6 +47,23 @@ from SWAGGYMUSIC.utils.channel_resolution import (
 pytestmark = pytest.mark.asyncio
 
 CHANNEL_ID = -1001234567890
+
+
+def _mock_member_invite(monkeypatch):
+    """Telegram answers ``ChatInviteAlready`` for an invite the bot
+    already used: the resolver now calls ``messages.checkChatInvite``
+    EXPLICITLY, so the tests simulate that API surface.  The raw channel
+    id is the -100-prefixed id without the prefix — exactly what
+    Telegram puts in the answer."""
+    from SWAGGYMUSIC import app
+
+    raw_id = int(str(CHANNEL_ID)[4:])
+    answer = ChatInviteAlready(chat=RawChannel(
+        id=raw_id, title="My Channel", photo=None, date=0,
+        broadcast=True, megagroup=False,
+    ))
+    monkeypatch.setattr(app, "invoke", AsyncMock(return_value=answer))
+    return app
 
 
 def make_chat(chat_id=CHANNEL_ID, title="My Channel", username="mychannel"):
@@ -191,29 +213,36 @@ class TestResolve:
         self, monkeypatch,
     ):
         """Telegram's checkChatInvite answers ChatInviteAlready for an
-        invite the bot already used — kurigram returns the real chat."""
+        invite the bot already used — the resolver derives the real
+        channel id from it (the explicit API path)."""
         from SWAGGYMUSIC import app
 
+        _mock_member_invite(monkeypatch)
         get_chat = AsyncMock(return_value=make_chat())
         monkeypatch.setattr(app, "get_chat", get_chat)
         chat_id, chat = await resolve_channel_input(
             "https://t.me/+PrivateInv1te",
         )
         assert chat_id == CHANNEL_ID
-        get_chat.assert_awaited_once_with("https://t.me/+PrivateInv1te")
+        assert chat.title == "My Channel"
+        # the rich fetch used the RESOLVED id, not the raw link
+        get_chat.assert_awaited_once_with(CHANNEL_ID)
 
     async def test_private_invite_not_a_member_is_honestly_unresolvable(
         self, monkeypatch,
     ):
-        """Bot NOT a member: Telegram returns invite metadata only (an
-        id-less preview chat).  The resolver must NOT guess an id — it
-        states the Telegram API limitation instead."""
+        """Bot NOT a member: checkChatInvite answers with invite METADATA
+        only (a ChatInvite preview that carries NO id).  The resolver
+        must NOT guess an id — it states the Telegram API limitation
+        instead."""
         from SWAGGYMUSIC import app
 
-        preview = SimpleNamespace(id=None, is_preview=True,
-                                  title="Private Channel")
-        get_chat = AsyncMock(return_value=preview)
-        monkeypatch.setattr(app, "get_chat", get_chat)
+        monkeypatch.setattr(
+            app, "invoke", AsyncMock(return_value=ChatInvite(
+                title="Private Channel", photo=None,
+                participants_count=10, color=0,
+            )),
+        )
         with pytest.raises(ChannelResolutionError) as exc:
             await resolve_channel_input("https://t.me/+NotAMember1")
         assert exc.value.code == "invite_unresolvable"
@@ -223,11 +252,12 @@ class TestResolve:
     async def test_approval_invite_same_honest_limitation(self, monkeypatch):
         from SWAGGYMUSIC import app
 
-        preview = SimpleNamespace(id=None, is_preview=True,
-                                  title="Approval Channel",
-                                  join_by_request=True)
-        get_chat = AsyncMock(return_value=preview)
-        monkeypatch.setattr(app, "get_chat", get_chat)
+        monkeypatch.setattr(
+            app, "invoke", AsyncMock(return_value=ChatInvite(
+                title="Approval Channel", photo=None,
+                participants_count=10, color=0, request_needed=True,
+            )),
+        )
         with pytest.raises(ChannelResolutionError) as exc:
             await resolve_channel_input("https://t.me/+ApprovalInv1te")
         assert exc.value.code == "invite_unresolvable"
@@ -235,8 +265,9 @@ class TestResolve:
     async def test_expired_invite_link(self, monkeypatch):
         from SWAGGYMUSIC import app
 
-        get_chat = AsyncMock(side_effect=InviteHashExpired())
-        monkeypatch.setattr(app, "get_chat", get_chat)
+        monkeypatch.setattr(
+            app, "invoke", AsyncMock(side_effect=InviteHashExpired()),
+        )
         with pytest.raises(ChannelResolutionError) as exc:
             await resolve_channel_input("https://t.me/+ExpiredLink1")
         assert exc.value.code == "invite_expired"
@@ -245,8 +276,9 @@ class TestResolve:
     async def test_invalid_invite_link(self, monkeypatch):
         from SWAGGYMUSIC import app
 
-        get_chat = AsyncMock(side_effect=InviteHashInvalid())
-        monkeypatch.setattr(app, "get_chat", get_chat)
+        monkeypatch.setattr(
+            app, "invoke", AsyncMock(side_effect=InviteHashInvalid()),
+        )
         with pytest.raises(ChannelResolutionError) as exc:
             await resolve_channel_input("https://t.me/+BrokenLink1")
         assert exc.value.code == "invite_invalid"
@@ -510,6 +542,7 @@ class TestEveryFeatureUsesTheSharedResolver:
     ):
         """Invite link + bot already a member → resolves to the real
         channel and continues the original workflow."""
+        _mock_member_invite(monkeypatch)
         _plugin, calls, _replies, session, _v, _m = await drive_feature(
             monkeypatch, "setlink", "https://t.me/+PrivateInv1te",
         )

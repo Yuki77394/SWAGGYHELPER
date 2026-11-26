@@ -37,12 +37,13 @@ This module is the SINGLE parser/resolver all of those wizards share:
     usernames; a private/inexistent one raises and is mapped to a
     clear error)
   * ``https://t.me/channelname``      → kind ``username`` (public link)
-  * ``https://t.me/+invitecode``      → kind ``invite``  → kurigram's
-    ``get_chat`` runs ``messages.checkChatInvite`` for us:
+  * ``https://t.me/+invitecode``      → kind ``invite``  → resolved
+    EXPLICITLY with ``messages.checkChatInvite`` (the same method
+    kurigram's ``get_chat`` uses for invite links):
       - the bot is ALREADY a member  → ``ChatInviteAlready`` → the real
-        channel is returned and the workflow continues;
+        channel id is returned and the workflow continues;
       - the bot is NOT a member      → Telegram answers with invite
-        metadata only (a *preview* chat with NO id) — Telegram does
+        metadata only (a *preview* with NO id) — Telegram does
         not reveal the channel behind an invite link to non-members,
         and a bot cannot join a private channel by itself.  That is an
         API limitation, reported honestly: the user is told to add the
@@ -56,7 +57,9 @@ This module is the SINGLE parser/resolver all of those wizards share:
 Invalid / expired / inaccessible inputs each get their own message
 (``INVITE_HASH_INVALID`` / ``INVITE_HASH_EXPIRED`` / ``ChannelPrivate``
 / ``PeerIdInvalid`` / preview-without-id …), so the user always knows
-what went wrong and what to do next.
+what went wrong and what to do next.  Access errors on a VALID invite
+(``ChannelInvalid`` & friends) are reported as access problems — never
+as "this invite link is invalid".
 
 Feature-specific logic (settings, verification, menus, logging) is
 NOT touched: a feature calls ``resolve_channel_input`` in place of its
@@ -262,17 +265,184 @@ def _unreachable(exc: Exception) -> ChannelResolutionError:
     )
 
 
-def _invite_failure(exc: Exception) -> ChannelResolutionError:
+def _invite_api_failure(exc: Exception) -> ChannelResolutionError:
+    """Map a Telegram failure DURING invite resolution to an honest error.
+
+    Only the invite-hash errors mean the LINK itself is bad:
+
+    * ``InviteHashExpired`` (Telegram ``INVITE_HASH_EXPIRED``) — the link
+      was revoked or has expired;
+    * ``InviteHashInvalid`` (``INVITE_HASH_INVALID``) — the link is
+      malformed or points nowhere.
+
+    Every OTHER error — ``ChannelInvalid``, ``PeerIdInvalid``,
+    ``ChatAdminRequired``, network problems, … — is an ACCESS failure on
+    a possibly perfectly valid link, so it must NOT be reported as
+    "this invite link is invalid" (that misreport was exactly the bug
+    this resolver used to have).  Such failures get the "I can't reach
+    that channel" message with the real Telegram error name shown.
+    """
     name = type(exc).__name__.upper()
     if "EXPIRED" in name:
         return ChannelResolutionError(
             _INVITE_EXPIRED_TEXT, code="invite_expired", cause=exc,
         )
-    if "INVALID" in name:
+    if "INVALID" in name and ("INVITE" in name or "HASH" in name):
         return ChannelResolutionError(
             _INVITE_INVALID_TEXT, code="invite_invalid", cause=exc,
         )
     return _unreachable(exc)
+
+
+def _is_rpc_error(exc: BaseException) -> bool:
+    """True for a genuine Telegram API error (not a local/transport one).
+
+    Kurigram's base class is ``pyrogram.errors.RPCError`` (older forks
+    named it ``PyrogramError``) — both are accepted so the resolver
+    stays correct across versions.
+    """
+    try:
+        from pyrogram.errors import RPCError as _rpc_base
+    except Exception:
+        try:
+            from pyrogram.errors import PyrogramError as _rpc_base
+        except Exception:
+            return False
+    return isinstance(exc, _rpc_base)
+
+
+# ---------------------------------------------------------------------------
+# Private / approval invite links — explicit messages.checkChatInvite
+# ---------------------------------------------------------------------------
+
+# The normalized invite forms parse_channel_input produces:
+#   https://t.me/+HASH           https://t.me/joinchat/HASH
+_INVITE_HASH_EXTRACT_RE = re.compile(
+    r"^https://t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)$"
+)
+
+
+def _invite_hash(link: str) -> Optional[str]:
+    match = _INVITE_HASH_EXTRACT_RE.match(str(link or ""))
+    return match.group(1) if match else None
+
+
+def _raw_chat_id(chat: Any) -> Optional[int]:
+    """A raw MTProto chat object's real id (the -100… channel form).
+
+    ``raw.types.Channel`` → ``utils.get_channel_id`` (what kurigram's own
+    ``get_chat`` does for invite answers); ``raw.types.Chat`` (a basic
+    group) → the negative ``-id`` form.  Anything else has no usable id.
+    """
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        return None
+    try:
+        chat_id = int(chat_id)
+    except (TypeError, ValueError):
+        return None
+    type_name = type(chat).__name__
+    if type_name.endswith("Channel"):
+        try:
+            from pyrogram import utils as pyro_utils
+
+            return int(pyro_utils.get_channel_id(chat_id))
+        except Exception:
+            return int(f"-100{chat_id}")
+    if type_name == "Chat":  # raw.types.Chat — a basic group
+        return -chat_id
+    return None
+
+
+async def _resolve_invite(app_client: Any, link: str) -> Tuple[int, Any]:
+    """Resolve a private/approval invite link to its real channel id.
+
+    The proper API method (supported by kurigram 2.2.25 and used by its
+    own ``get_chat`` for invite links) is ``messages.checkChatInvite`` —
+    called here EXPLICITLY so every possible answer is handled honestly:
+
+    * ``ChatInviteAlready`` — the bot already used this invite, i.e. it
+      IS a member: the real chat comes back and the real channel id is
+      returned (the workflow continues exactly as with a numeric id).
+    * ``ChatInvitePeek`` — same id extraction when Telegram includes the
+      chat (public-adjacent previews).
+    * ``ChatInvite`` — invite METADATA only, with NO id: the bot is NOT
+      a member.  Telegram does not reveal which channel sits behind an
+      invite link to non-members and a bot cannot join a private channel
+      by itself — reported honestly, never guessed (admin status of the
+      USER does not make the link decodable for the BOT either).
+    * ``InviteHashExpired`` / ``InviteHashInvalid`` — accurate "expired"
+      / "invalid" errors for a genuinely bad link.
+
+    Any other Telegram error (``ChannelInvalid``, ``PeerIdInvalid``, …)
+    is an ACCESS failure, not a bad link, and is reported as such.
+    """
+    from pyrogram.raw import functions as raw_functions
+    from pyrogram.raw import types as raw_types
+
+    invite_hash = _invite_hash(link)
+    if not invite_hash:
+        raise _invalid()
+
+    answer = await app_client.invoke(
+        raw_functions.messages.CheckChatInvite(hash=invite_hash),
+    )
+
+    chat = getattr(answer, "chat", None)
+    if chat is not None:  # ChatInviteAlready / ChatInvitePeek
+        chat_id = _raw_chat_id(chat)
+        if chat_id is None:
+            raise ChannelResolutionError(
+                _INVITE_UNRESOLVABLE_TEXT, code="invite_unresolvable",
+            )
+        # Best-effort rich Chat (title, username, …).  The features only
+        # need the id, so a failed fetch never fails the resolution.
+        rich = None
+        try:
+            rich = await app_client.get_chat(chat_id)
+        except Exception:
+            rich = None
+        return int(chat_id), rich
+
+    if isinstance(answer, raw_types.ChatInvite):
+        # Id-less preview — the bot is NOT a member of that channel.
+        raise ChannelResolutionError(
+            _INVITE_UNRESOLVABLE_TEXT, code="invite_unresolvable",
+        )
+
+    # Unknown answer shape with no chat inside — cannot be resolved.
+    raise ChannelResolutionError(
+        _INVITE_UNRESOLVABLE_TEXT, code="invite_unresolvable",
+    )
+
+
+def _chat_result(chat: Any, *, kind: str = "username") -> Tuple[int, Any]:
+    """Normalise a kurigram ``Chat`` from ``get_chat`` to ``(id, chat)``.
+
+    ``id``-less chats are kurigram's id-less PREVIEW for a non-member
+    invite (Telegram hides the channel behind an invite from a bot that
+    is not a member) — reported honestly for invite inputs.  For a
+    public username an id-less answer is an ACCESS problem, not a bad
+    link.  A non-integer id is treated as unreachable rather than
+    leaking a raw string into feature workflows.
+    """
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        if kind == "invite":
+            raise ChannelResolutionError(
+                _INVITE_UNRESOLVABLE_TEXT, code="invite_unresolvable",
+            )
+        raise ChannelResolutionError(
+            _UNREACHABLE_TEXT.format(detail="chat id not resolvable"),
+            code="unreachable",
+        )
+    try:
+        return int(chat_id), chat
+    except (TypeError, ValueError):
+        raise ChannelResolutionError(
+            _UNREACHABLE_TEXT.format(detail="chat id not resolvable"),
+            code="unreachable",
+        )
 
 
 async def resolve_channel_input(
@@ -305,36 +475,32 @@ async def resolve_channel_input(
     if app_client is None:
         from SWAGGYMUSIC import app as app_client  # default client
 
+    if kind == "invite":
+        try:
+            return await _resolve_invite(app_client, value)
+        except ChannelResolutionError:
+            raise
+        except Exception as exc:
+            if _is_rpc_error(exc):
+                # Telegram answered with an error: expired / invalid hash
+                # vs. everything else (an ACCESS failure, not a bad link).
+                raise _invite_api_failure(exc)
+            # The raw layer was unusable (a stubbed/custom client, a fork
+            # without it) — kurigram's own get_chat understands invite
+            # links too; its errors follow the SAME honest mapping.
+            try:
+                chat = await app_client.get_chat(value)
+            except Exception as exc2:
+                raise _invite_api_failure(exc2)
+            return _chat_result(chat, kind="invite")
+
+    # Public @username / public t.me link — get_chat, as before.
     try:
         chat = await app_client.get_chat(value)
     except Exception as exc:
-        if kind == "invite":
-            raise _invite_failure(exc)
         raise _unreachable(exc)
 
-    chat_id = getattr(chat, "id", None)
-    if chat_id is None:
-        # Kurigram's get_chat returns an id-less PREVIEW chat when
-        # checkChatInvite answered with invite metadata only — i.e. the
-        # bot is NOT a member of that private channel.  Telegram will
-        # not tell a non-member which channel sits behind the link, and
-        # bots cannot self-join private channels: report the limitation
-        # honestly instead of guessing.
-        raise ChannelResolutionError(
-            _INVITE_UNRESOLVABLE_TEXT, code="invite_unresolvable",
-        )
-    try:
-        chat_id = int(chat_id)
-    except (TypeError, ValueError):
-        # A "chat" without an integer id cannot be addressed — treat it
-        # as unreachable rather than leaking a raw string into the
-        # feature workflows (every feature stores an int chat id).
-        raise ChannelResolutionError(
-            _UNREACHABLE_TEXT.format(detail="chat id not resolvable"),
-            code="unreachable",
-        )
-
-    return chat_id, chat
+    return _chat_result(chat, kind="username")
 
 
 __all__ = [

@@ -109,6 +109,7 @@ import config
 from pyrogram.errors import FloodWait, RPCError
 
 from SWAGGYMUSIC.logging import LOGGER
+from SWAGGYMUSIC.utils.schedule_time import IST, _MONTHS
 
 log = LOGGER("SWAGGYMUSIC.logger")
 
@@ -338,8 +339,25 @@ def _format_username(user) -> str:
 
 
 def _format_timestamp() -> str:
-    """Human-readable UTC timestamp for log entries."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    """Human-readable IST timestamp for log entries.
+
+    Telegram runs on UTC and everything STORED (jobs, schedules, audit
+    rows) stays UTC — only this DISPLAY conversion is Indian Standard
+    Time (Asia/Kolkata, UTC+05:30).  The conversion goes through the
+    timezone-aware ``.astimezone(IST)`` of the project's shared IST
+    definition (``utils.schedule_time`` — IST has no DST, so the fixed
+    offset is exact); date AND time are both taken from the CONVERTED
+    datetime, so a 19:56 UTC event correctly reads as 01:26 AM the NEXT
+    calendar day.  Never manual "+5:30" arithmetic.
+    """
+    local = datetime.now(timezone.utc).astimezone(IST)
+    hour12 = local.hour % 12 or 12
+    am_pm = "AM" if local.hour < 12 else "PM"
+    month = _MONTHS[local.month - 1]
+    return (
+        f"{local.day:02d} {month} {local.year:04d}, "
+        f"{hour12:02d}:{local.minute:02d}:{local.second:02d} {am_pm} IST"
+    )
 
 
 def _format_channel_title(chat) -> str:
