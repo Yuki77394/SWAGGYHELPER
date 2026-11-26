@@ -30,7 +30,7 @@ from pyrogram.types import (CallbackQuery, InlineKeyboardMarkup,
 import config
 from SWAGGYMUSIC import app
 from SWAGGYMUSIC.misc import _boot_
-from SWAGGYMUSIC.utils.activity_logger import log_user_start
+from SWAGGYMUSIC.utils.logger import log_bot_added_to_channel, log_user_start
 from SWAGGYMUSIC.utils.database import (add_served_chat, add_served_user,
                                        blacklisted_chats, get_lang,
                                        is_banned_user)
@@ -179,8 +179,8 @@ async def start_pm(client, message: Message, _):
             caption=_build_start_caption(message.from_user, _["start_2"]),
             out=out,
         )
-        # Centralized activity logger — checks is_on_off(2) internally
-        # and sends to config.LOGGER_ID.  Never raises, never duplicates.
+        # Centralized logger — sends to config.LOGGER_ID (always on when
+        # configured).  Never raises, never duplicates.
         await log_user_start(message.from_user)
 
 
@@ -265,6 +265,13 @@ async def welcome(client, message: Message):
                 except Exception:
                     pass
             if member.id == app.id:
+                # Centralized logger — BOT ADDED TO CHANNEL event (groups;
+                # channels are covered by the chat_member_updated handler
+                # below and the first-activity registration log).
+                with suppress(Exception):
+                    await log_bot_added_to_channel(
+                        message.chat, actor=message.from_user,
+                    )
                 if message.chat.type != ChatType.SUPERGROUP:
                     await message.reply_text(_["start_4"])
                     return await app.leave_chat(message.chat.id)
@@ -296,3 +303,41 @@ async def welcome(client, message: Message):
                 await message.stop_propagation()
         except Exception as ex:
             print(ex)
+
+@app.on_chat_member_updated(group=-1)
+async def _log_bot_channel_membership(_, update):
+    """Centralized logger — BOT ADDED TO CHANNEL event for channels.
+
+    Telegram sends ``updateChannelParticipant`` when the bot is added or
+    promoted in a chat. This handler reports only the BOT'S OWN membership
+    change (never other members') and never raises: logger failures must
+    not disturb the dispatcher. Channels report here; groups already log
+    through the welcome handler above.
+    """
+    try:
+        new_member = getattr(update, "new_chat_member", None)
+        old_member = getattr(update, "old_chat_member", None)
+        if new_member is None or int(getattr(new_member, "id", 0) or 0) != int(getattr(app, "id", 0) or 0):
+            return
+        from pyrogram.enums import ChatMemberStatus as _CMS
+
+        was_member = bool(
+            old_member is not None
+            and getattr(old_member, "status", None) in (
+                _CMS.OWNER, _CMS.ADMINISTRATOR, _CMS.MEMBER,
+            )
+        )
+        is_member = bool(
+            getattr(new_member, "status", None) in (
+                _CMS.OWNER, _CMS.ADMINISTRATOR, _CMS.MEMBER,
+            )
+        )
+        chat = getattr(update, "chat", None)
+        if is_member and not was_member:
+            await log_bot_added_to_channel(chat)
+        elif is_member and getattr(new_member, "status", None) == _CMS.ADMINISTRATOR:
+            # Promotion/permission change in an existing chat — log once per
+            # chat; log_bot_added_to_channel carries the channel info + ID.
+            await log_bot_added_to_channel(chat)
+    except Exception:
+        pass

@@ -19,14 +19,42 @@
 | `/setanonymous` | PM with the bot | Per-channel anonymous-post protection (ENABLE/DISABLE). When on, posts Telegram attributes to an admin are kept — signed with the admin's name (**Sign Messages**) or sent as the admin's own profile (**Show Authors' Profiles**). Anonymous posts are deleted: unsigned posts as the channel, posts as another channel, unknown senders (service messages are exempt). Requires **Sign Messages** on in the channel — otherwise Telegram hides every author, so enabling is refused. The bot never looks up or names an admin. |
 | `/setlink on \| off` | Channels only (+ PM wizard) | **All-Link Blocker** — delete channel posts that carry links: HTTP/HTTPS and `www.` URLs, recognizable site URLs (Instagram, YouTube, Facebook, WhatsApp …), `t.me` / invite / `tg://` links, and any text, @username or emoji hiding a clickable URL (Telegram TEXT_LINK entities). Checked in text, captions, forwards, **edited** posts and media albums — an album containing a link is deleted whole. Plain **@usernames with no URL attached are always allowed**; e-mail addresses and ordinary text are never touched. |
 | `/setforward on \| off` | Channels only (+ PM wizard) | **Forward Post Remover** — delete every **forwarded** channel post: text, photos, videos, documents and any other media, forwarded from users, hidden accounts, groups or channels (a forwarded album goes whole). Normal (non-forwarded) posts, service messages and the bot's own posts are never touched. Only channel admins — or the bot owner through the PM wizard — can change it; the bot needs **Delete Messages**. A copy sent with Telegram's "hide sender name" option has no forward tag and is kept like a normal post. |
+| `/approvalmode on \| off` | Channels only (+ PM wizard) | **Approval Mode** — while enabled, a channel post is kept only when it mentions at least one **approved username**. Posts carrying approved **and** unapproved usernames are kept and a warning is logged (mixed posts are never deleted); posts with **no** approved username — including posts without any username — are deleted. Detection covers text, captions and Telegram entities (MENTION / TEXT_MENTION plus an `@handle` text scan); matches are **exact** (`@john` never matches `@johnny`). A media album is judged once and kept or deleted whole. Manage approved usernames in the PM wizard (add / remove / view / clear). |
+| `/bannedwords on \| off` | Channels only (+ PM wizard) | **Banned Words** — delete channel posts whose text or caption contains a configured banned word or phrase. Matching is **case-insensitive** and **whole-word** (banned `cross` never matches `crossed`); phrases are supported. Edited posts are checked too, and an album containing a banned word is deleted whole. The PM wizard manages the list (add / remove / view / clear) and the on/off state; the word list survives a disable. |
 | `/createpost`  | PM with the bot | Interactive Post Creator — Hidden Video Preview or Normal Post (Format 1 / Format 2) with manual text, video, photo, button styles, preview, cancel, back. |
+
+### Naming a channel — every wizard accepts all input forms
+
+Every feature that asks for a channel (the `/setdelay` / `/setgap` PM wizard,
+`/setlink`, `/setforward`, `/setanonymous`, `/bannedwords`, `/approvalmode`,
+`/createpost` and `/Schedule`) shares ONE resolver
+(`SWAGGYMUSIC/utils/channel_resolution.py`). You can send:
+
+* the numeric Channel ID — `-1001234567890`
+* the public username — `@channelname` (or just `channelname`)
+* a public link — `https://t.me/channelname`
+* a private invite link — `https://t.me/+invitecode` (or the legacy
+  `https://t.me/joinchat/…`)
+* an approval-invite link (`+` links of channels with join requests)
+
+Everything is resolved to the real channel ID, and the feature's normal
+checks continue unchanged: the bot's access and admin permissions are
+verified, and only then does the original settings workflow run.
+
+Telegram API limits are respected and stated honestly: a private or
+approval invite link can be resolved **only when the bot is already a
+member of that channel** — Telegram does not reveal the channel behind an
+invite link to non-members, and bots cannot join a private channel by
+themselves. Expired, revoked or invalid invite links, inaccessible
+channels and missing admin rights each get their own clear error
+message.
 
 `/setdelay on` and `/setgap on` are intentionally **invalid** — the bot replies
 with the help text.
 
 All user-facing commands:
 
-`/start`, `/help`, `/privacy`, `/setdelay`, `/setgap`, `/setanonymous`, `/setlink`, `/setforward`, `/createpost`, `/cancel`
+`/start`, `/help`, `/privacy`, `/setdelay`, `/setgap`, `/setanonymous`, `/setlink`, `/setforward`, `/approvalmode`, `/bannedwords`, `/createpost`, `/cancel`
 
 (`/cancel` is part of the Create Post workflow.)
 
@@ -102,6 +130,7 @@ All user-facing commands:
   Telegram's own forward header on the raw update (`fwd_from`) and
   Kurigram 2.2.25's `Message.forward_origin`. The filter runs in handler
   group -25: after the `/setlink` (-40) and `/setanonymous` (-30) filters
+  and before the `/bannedwords` (-24) and `/approvalmode` (-23) filters
   (a post they already removed is left to them) and before the gap/delay
   engine (group 0), so a removed forward never becomes a `/setgap`
   reference or a `/setdelay` job. FloodWait deletions are retried by the
@@ -226,16 +255,80 @@ prettytable, hachoir, beautifulsoup4, Unidecode, httpx, dnspython,
 APScheduler, aiofiles, requests.
 
 
+## Centralized Logger
+
+Every log goes to the chat configured in `LOGGER_ID` through ONE module —
+`SWAGGYMUSIC/utils/logger.py` — and nowhere else. The old activity logger and
+its `/logger enable|disable` control were removed: logging is always on when
+`LOGGER_ID` is configured, so the audit trail cannot be silently switched off.
+
+Events reported automatically:
+
+* bot started (with a delivery gate: an unreachable logger group aborts boot),
+* bot added to a channel / channel registered (channel information + ID),
+* every feature's settings changes (Set Delay, Set Gap, Anonymous Post
+  protection, Link Restriction, Forward Post Remover, Approval Mode, Banned
+  Words) with source (channel command vs. private wizard), actor and status,
+* approved-username and banned-word list changes,
+* Create Post activity (denied attempts and successful publishes),
+* scheduled-post lifecycle events,
+* post deletions — one "POST DELETED" event per post with channel name/ID,
+  post ID, human-readable reason (including the matched banned word), the
+  responsible feature, an escaped/trimmed preview (text, caption or a
+  `[media]` label) and the REAL status (`DELETED`, `PENDING RETRY` after a
+  FloodWait-queued retry, or `FAILED` — the log never claims a deletion
+  Telegram did not confirm),
+* mixed-username warnings from Approval Mode (post kept),
+* failed operations (e.g. archive failures).
+
+Reliability guarantees: FloodWait and RPC errors never crash a handler;
+every genuine event is always logged — there is deliberately NO time-window
+deduplication, so repeated setting changes and multiple Create Post
+publications each produce their own log; duplicates are prevented only for
+the same actual event being processed more than once, via reliable
+event-specific identifiers (message ids, MongoDB event keys) and an atomic
+per-event claim in MongoDB (worker retries and restarts included). Deletion
+logs use a persistent MongoDB delivery state (`deletion_log_delivery`
+collection — the source of truth): a delivery record with the event's unique
+`event_key` is created BEFORE the send and tracked through `pending` →
+`sending` → `sent` (plus an honest `uncertain` state); concurrent workers
+claim it atomically, and a record is marked `sent` — with Telegram's
+returned message id — only after Telegram accepted the message. Recovery
+reads ONLY MongoDB (pending + uncertain + abandoned records) and never
+scans Telegram history. It runs in two places: once at startup, and on a
+periodic retry worker (every 5 minutes) while the bot is up — so recovery
+does not depend on a restart. Both sweeps process candidates in batches of
+200 and keep fetching further batches until no eligible record is left — a
+backlog of any size is fully processed, never just the first 200. Batches
+paginate FORWARD by `_id` (each fetch continues strictly after the last
+`_id` of the previous batch), so the query never grows a `$nin` exclusion
+list, and a failing record simply falls behind the cursor — it can never
+block other records or loop the sweep. Failed
+records are retried with a per-record exponential backoff (30s → 60s →
+120s → … capped at 1 hour) so a permanently failing record never causes
+tight retry loops or excessive Telegram API calls; a stale `sending`
+record (its worker died) is taken over safely — at startup regardless of
+its lease, at runtime only after the lease expired. A failure inside one
+batch never stops the remaining records or the following batches. Honest
+limitation: the
+window in which a process dies AFTER Telegram accepted a message but BEFORE
+the success was persisted cannot be resolved without scanning Telegram
+history (Telegram `sendMessage` has no idempotency key), so that window is
+handled at-least-once — the log cannot be lost, but a rare, exactly
+identifiable (via its embedded `EK:<event-key>` line) duplicate in the
+logger group is possible. User content is HTML-escaped and previews are
+truncated; no credentials are ever logged.
+
 ## Deletion Audit Archive (optional)
 
 Set `AUDIT_CHANNEL_ID` to a private/public channel where the bot is an admin
 with permission to post messages. When configured, bot-managed post deletions
-are normally forwarded there using Telegram's native forwarding (so Telegram
-can display its normal source attribution/signature). The separate `LOGGER_ID`
-remains the logs group: it receives the deletion reason, source, author/signature
-metadata where available, and a clickable link to the forwarded audit-channel
-message. Audit metadata is stored in MongoDB's `deletion_audit_logs` collection
-without a TTL index. Leave `AUDIT_CHANNEL_ID` empty to disable this feature.
+are forwarded there using Telegram's native forwarding (so Telegram can
+display its normal source attribution/signature). The centralized logger
+links the forwarded copy in the deletion log. Audit metadata is stored in
+MongoDB's `deletion_audit_logs` collection without a TTL index. Leave
+`AUDIT_CHANNEL_ID` empty to disable the forwarding — the deletion logs to
+`LOGGER_ID` keep working either way.
 
 Telegram does not expose a reliable event for every manual deletion performed
 by another channel administrator. Such deletions are not claimed as detected by

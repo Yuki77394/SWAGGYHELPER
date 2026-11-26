@@ -1,7 +1,8 @@
-"""Help & Commands menu: 3 rows x 2 category buttons, the
+"""Help & Commands menu: 4 rows x 2 category buttons, the
 "Anonymous Post" page (/setanonymous), the "Link Restriction" page
-(/setlink), the "Forward Post Remover" page (/setforward), and every
-existing button/callback.
+(/setlink), the "Forward Post Remover" page (/setforward), the
+"Approval Mode" page (/approvalmode), the "Banned Words" page
+(/bannedwords), and every existing button/callback.
 
 Callback queries are REAL ``pyrogram.types.CallbackQuery`` objects delivered
 through the handlers actually registered on ``app`` (gap_harness.
@@ -27,7 +28,8 @@ from pyrogram.enums import ButtonStyle, ChatType, ParseMode
 USER = 777
 GRID = [["help_callback hb1", "help_callback hb2"],
         ["help_callback hb3", "help_callback hb4"],
-        ["help_callback hb5", "help_callback hb6"]]
+        ["help_callback hb5", "help_callback hb6"],
+        ["help_callback hb7", "help_callback hb8"]]
 
 
 def _strings():
@@ -95,17 +97,18 @@ class TestLayout:
         (None, "close", "CLOSE_BUTTON"),            # /help, /start help
         (True, "settingsback_helper", "BACK_BUTTON"),  # opened from the Start panel
     ])
-    def test_three_rows_of_two_categories_then_navigation(self, start, nav_data, nav_label):
+    def test_four_rows_of_two_categories_then_navigation(self, start, nav_data, nav_label):
         from SWAGGYMUSIC.utils.inline.help import help_pannel
 
         _ = _strings()
         rows = _rows(help_pannel(_, start))
-        assert len(rows) == 4
-        assert [[data for _t, data, _s in row] for row in rows[:3]] == GRID
-        assert [[text for text, _d, _s in row] for row in rows[:3]] == [
-            [_["H_B_1"], _["H_B_2"]], [_["H_B_3"], _["H_B_4"]], [_["H_B_5"], _["H_B_6"]]]
-        assert all(style == ButtonStyle.PRIMARY for row in rows[:3] for _t, _d, style in row)
-        assert rows[3] == [(_[nav_label], nav_data, ButtonStyle.DANGER)]
+        assert len(rows) == 5
+        assert [[data for _t, data, _s in row] for row in rows[:4]] == GRID
+        assert [[text for text, _d, _s in row] for row in rows[:4]] == [
+            [_["H_B_1"], _["H_B_2"]], [_["H_B_3"], _["H_B_4"]],
+            [_["H_B_5"], _["H_B_6"]], [_["H_B_7"], _["H_B_8"]]]
+        assert all(style == ButtonStyle.PRIMARY for row in rows[:4] for _t, _d, style in row)
+        assert rows[4] == [(_[nav_label], nav_data, ButtonStyle.DANGER)]
 
     def test_labels(self):
         _ = _strings()
@@ -113,6 +116,8 @@ class TestLayout:
         assert _["H_B_4"] == "ᴀɴᴏɴʏᴍᴏᴜs ᴘᴏsᴛ"   # "Anonymous Post" in the menu's small caps
         assert _["H_B_5"] == "ʟɪɴᴋ ʀєsᴛʀɪᴄᴛɪᴏɴ"   # "Link Restriction", same small-caps style
         assert _["H_B_6"] == "ꜰᴏʀᴡᴀʀᴅ ʀєᴍᴏᴠєʀ"    # "Forward (Post) Remover", same style
+        assert _["H_B_7"] == "ᴀᴘᴘʀᴏᴠᴀʟ ᴍᴏᴅᴇ"      # "Approval Mode", same small-caps style
+        assert _["H_B_8"] == "ʙᴀɴɴєᴅ ᴡᴏʀᴅs"       # "Banned Words", same style
 
     def test_category_page_back_button_unchanged(self):
         from SWAGGYMUSIC.utils.inline.help import help_back_markup
@@ -146,6 +151,8 @@ class TestCallbacks:
             "help_callback hb4": help_mod.helper_cb,
             "help_callback hb5": help_mod.helper_cb,
             "help_callback hb6": help_mod.helper_cb,
+            "help_callback hb7": help_mod.helper_cb,
+            "help_callback hb8": help_mod.helper_cb,
             "close": help_mod.close_helper,
             "settingsback_helper": start_mod.back_to_start_home,   # BACK -> Start panel
             "settings_back_helper": help_mod.helper_private,       # page BACK -> help menu
@@ -159,7 +166,7 @@ class TestCallbacks:
 
     @pytest.mark.parametrize("cb, page", [
         ("hb1", "HELP_1"), ("hb2", "HELP_2"), ("hb3", "HELP_3"), ("hb4", "HELP_4"),
-        ("hb5", "HELP_5"), ("hb6", "HELP_6"),
+        ("hb5", "HELP_5"), ("hb6", "HELP_6"), ("hb7", "HELP_7"), ("hb8", "HELP_8"),
     ])
     async def test_category_shows_its_page_with_back_button(self, telegram, cb, page):
         from strings import helpers
@@ -187,7 +194,7 @@ class TestCallbacks:
 
     @pytest.mark.parametrize("cb, page", [
         ("hb1", "HELP_1"), ("hb2", "HELP_2"), ("hb3", "HELP_3"), ("hb4", "HELP_4"),
-        ("hb5", "HELP_5"), ("hb6", "HELP_6"),
+        ("hb5", "HELP_5"), ("hb6", "HELP_6"), ("hb7", "HELP_7"), ("hb8", "HELP_8"),
     ])
     async def test_category_callback_edits_photo_caption_not_text(self, telegram, monkeypatch, cb, page):
         from strings import helpers

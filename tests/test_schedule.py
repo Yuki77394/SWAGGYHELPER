@@ -717,10 +717,26 @@ class TestAccess:
 # ---------------------------------------------------------------------------
 
 class TestChannelValidation:
-    @pytest.mark.parametrize("text", ["abc", "12345", "-12345", "@mychannel", "-100", ""])
-    async def test_malformed_ids(self, channel, text):
+    @pytest.mark.parametrize("text", ["abc", "not a channel!!", "https://spam.com/x", ""])
+    async def test_unrecognisable_input(self, channel, text):
         reply, markup = await open_channel(OWNER, text or " ")
-        assert "Invalid Channel ID" in reply
+        assert "couldn't recognise" in reply
+        assert callbacks(markup) == ["sch:retry", "sch:abort"]
+
+    @pytest.mark.parametrize("text", ["12345", "-12345", "-100"])
+    async def test_numeric_ids_reach_channel_validation(self, channel, text):
+        """Well-formed numeric ids pass the shared parser and go to the
+        SAME _check_channel validation as before (harness: the bot is in
+        the channel, so they open the manager)."""
+        reply, _markup = await open_channel(OWNER, text)
+        assert "No scheduled posts found for this channel." in reply
+
+    async def test_username_string_never_becomes_a_chat_id(self, channel):
+        """A username resolves through Telegram; the harness has no peer
+        for it, so the resolver reports it unreachable (never leaks a
+        raw string into the session)."""
+        reply, markup = await open_channel(OWNER, "@no_such_channel")
+        assert "can't reach that channel" in reply
         assert callbacks(markup) == ["sch:retry", "sch:abort"]
 
     async def test_unreachable_channel(self, channel):
@@ -742,7 +758,7 @@ class TestChannelValidation:
         await open_channel(OWNER, "nope")
         q = await press(OWNER, "retry")
         text, markup = edited(q)
-        assert "Send the Channel ID" in text and sch.SESSIONS[OWNER]["step"] == "channel"
+        assert "ᴀᴅᴅ ᴄʜᴀɴɴᴇʟ" in text and sch.SESSIONS[OWNER]["step"] == "channel"
         q = await press(OWNER, "abort")
         assert "Sᴄʜᴇᴅᴜʟᴇ Mᴀɴᴀɢᴇʀ Cʟᴏsᴇᴅ" in edited(q)[0] and OWNER not in sch.SESSIONS
 
@@ -1762,7 +1778,7 @@ class TestDailyCreation:
         assert "sch:ty:daily" in callbacks(markup)
         q = await press(OWNER, "ty:daily")
         text, markup = edited(q)
-        assert "Dᴀɪʟʏ Sᴄʜᴇᴅᴜʟᴇ" in text and "Send the Channel ID where the post should be published." in text
+        assert "Dᴀɪʟʏ Sᴄʜᴇᴅᴜʟᴇ" in text and "ᴀᴅᴅ ᴄʜᴀɴɴᴇʟ" in text
         assert callbacks(markup) == ["sch:hm", "sch:abort"]
         reply = text_msg(OWNER, str(channel.id))
         await sch.handle_input(reply)
@@ -1814,7 +1830,7 @@ class TestDailyCreation:
     async def test_manage_button(self, channel):
         await open_home()
         text, markup = edited(await press(OWNER, "mg"))
-        assert "Send the Channel ID whose scheduled posts you want to manage." in text
+        assert "ᴀᴅᴅ ᴄʜᴀɴɴᴇʟ" in text
         assert callbacks(markup) == ["sch:hm", "sch:abort"]
         reply = text_msg(OWNER, str(channel.id))
         await sch.handle_input(reply)

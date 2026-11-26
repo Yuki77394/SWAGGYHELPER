@@ -22,15 +22,21 @@ from contextlib import suppress
 
 from pyrogram import filters
 from pyrogram.enums import ButtonStyle, ChatMemberStatus, ChatType
-from pyrogram.errors import FloodWait, RPCError
+from pyrogram.errors import FloodWait, MessageIdInvalid, RPCError
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from SWAGGYMUSIC import app
 from SWAGGYMUSIC.logging import LOGGER
 from SWAGGYMUSIC.utils.deletion_audit import archive_deletion, mark_deletion_result
 from SWAGGYMUSIC.utils import anonymous_policy
+from SWAGGYMUSIC.utils.logger import log_setanonymous_change
 from SWAGGYMUSIC.utils.database import queue_deletion_job, settings_db
 from SWAGGYMUSIC.utils.permissions import verify_channel_admin
+from SWAGGYMUSIC.utils.channel_resolution import (
+    CHANNEL_INPUT_PROMPT,
+    ChannelResolutionError,
+    resolve_channel_input,
+)
 
 log = LOGGER(__name__)
 PREFIX = "setanonymous"
@@ -112,8 +118,7 @@ async def setanonymous_start(_, message: Message):
         SESSIONS[message.from_user.id] = {"step": "channel_id"}
     await message.reply_text(
         "🛡️ <b>ANONYMOUS POST PROTECTION</b>\n\n"
-        "Please enter the <b>Channel ID</b> you want to manage.\n\n"
-        "Example: <code>-100123456789</code>",
+        + CHANNEL_INPUT_PROMPT,
         reply_markup=_cancel_menu(),
     )
 
@@ -188,6 +193,12 @@ async def setanonymous_callback(_, query: CallbackQuery):
                 + "<i>Telegram does not reveal which admin is behind a signed or channel-identity post; "
                 "the bot never tries to identify them.</i>"
             )
+        # Centralized logger — Anonymous Post settings event.
+        with suppress(Exception):
+            await log_setanonymous_change(
+                chat, query.from_user, "ENABLED" if enabled else "DISABLED",
+                source="PRIVATE CHAT",
+            )
         SESSIONS.pop(user_id, None)
     except Exception as exc:
         log.warning("setanonymous update failed for %s: %s", channel_id, exc)
@@ -205,10 +216,12 @@ async def setanonymous_channel_input(_, message: Message):
     if not session or session.get("step") != "channel_id":
         return
     raw = (message.text or "").strip()
+    # Shared resolver: numeric ID, @username, public t.me link,
+    # private/approval invite link.
     try:
-        channel_id = int(raw)
-    except ValueError:
-        return await message.reply_text("❌ Invalid Channel ID. Send a numeric ID, e.g. <code>-100123456789</code>.")
+        channel_id, _resolved_chat = await resolve_channel_input(raw)
+    except ChannelResolutionError as exc:
+        return await message.reply_text(exc.user_message)
 
     ok, reason = await verify_channel_admin(channel_id, message.from_user.id)
     if not ok:
@@ -336,6 +349,11 @@ async def anonymous_post_filter(_, message: Message):
                 original_post_time=_post_time(message),
                 reason="ANON_REJECT_RETRY",
             )
+            with suppress(Exception):
+                await mark_deletion_result(
+                    message.chat.id, message.id, status="pending_retry",
+                    detail=f"FloodWait {wait}s; retry queued as ANON_REJECT_RETRY",
+                )
             log.warning(
                 "anonymous post delete FloodWait chat=%s message=%s wait=%ss; retry queued",
                 message.chat.id, message.id, wait,

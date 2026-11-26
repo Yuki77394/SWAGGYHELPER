@@ -777,13 +777,13 @@ class TestPrivateWizard:
         await fwd_mod.setforward_callback(app, _query(uid, "setforward:cancel"))
         assert uid not in fwd_mod.SESSIONS
 
-    async def test_invalid_channel_id_reprompts(self, channel):
+    async def test_invalid_channel_input_reprompts(self, channel):
         uid = 7104
         await fwd_mod.setforward_private_start(app, _private_msg(uid))
         try:
             msg = _private_msg(uid, "not-a-number")
             await fwd_mod.setforward_channel_input(app, msg)
-            assert "Invalid Channel ID" in msg.reply_text.await_args.args[0]
+            assert "couldn't recognise" in msg.reply_text.await_args.args[0]
             assert uid in fwd_mod.SESSIONS                 # kept for a retry
         finally:
             fwd_mod.SESSIONS.pop(uid, None)
@@ -870,7 +870,7 @@ class TestRegistration:
         assert names[-17] == ["setforward_channel_handler"]
         assert names[-40][0] == "link_blocker_new_channel_post"
         assert names[-30] == ["anonymous_post_filter"]
-        assert -40 < -30 < -25 < -20 < -19 < -18 < -17 < 0
+        assert -40 < -30 < -25 < -24 < -23 < -20 < -19 < -18 < -17 < -16 < -15 < 0
 
     async def test_wizard_callbacks_never_hit_other_handlers(self):
         _help_plugins()   # their "close" / "help_callback" regexes are unanchored

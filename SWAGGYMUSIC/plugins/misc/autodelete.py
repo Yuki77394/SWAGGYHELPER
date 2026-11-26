@@ -165,6 +165,36 @@ MEDIA ALBUMS:
     reason ``FORWARD_REJECT_RETRY``) is handled by the forward filter.
     /setforward command posts are refused like the other commands.
 
+/BANNEDWORDS INTERACTION:
+    The banned-words filter (SWAGGYMUSIC/plugins/misc/bannedwords.py)
+    runs in group -24, after the forward filter and before the channel
+    commands. A post it rejects (banned word in text/caption, or any
+    item of an album it condemned) is marked in-process
+    (bannedwords_policy.was_rejected); this handler skips it, so a post
+    deleted for its words can never become the /setgap reference or a
+    /setdelay job. Its deletion (or FloodWait retry, reason
+    ``BANNED_WORD_RETRY``) is handled by the banned-words filter.
+
+/APPROVALMODE INTERACTION:
+    The approval-mode filter (SWAGGYMUSIC/plugins/misc/approvalmode.py)
+    runs in group -23, after the banned-words filter and before the
+    channel commands. A post without an approved username it rejects is
+    marked in-process (approval_policy.was_rejected); this handler skips
+    it, so such a post can never become the /setgap reference or a
+    /setdelay job. Its deletion (or FloodWait retry, reason
+    ``APPROVAL_RETRY``) is handled by the approval-mode filter.
+
+MODERATION PRIORITY (newest first judged, one delete per post):
+    -40 Link Restriction      (content: links)
+    -30 Anonymous Protection  (identity: sender)
+    -25 Forward Post Remover  (origin: forwarded)
+    -24 Banned Words          (content: words)
+    -23 Approval Mode         (content: usernames)
+      0 gap/delay engine
+    Every filter checks the previous filters' verdicts for the same
+    update and leaves an already-rejected post to that filter (no second
+    delete call, no duplicate deletion log).
+
 DELAY + GAP TOGETHER:
     Both work independently. A post that violates the gap is deleted
     immediately and never gets a deletion job. A post that survives
@@ -184,8 +214,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pyrogram import filters
 from pyrogram.enums import ChatMemberStatus, ChatType, MessageServiceType
-from pyrogram.errors import (FloodWait, InternalServerError, RPCError,
-                             ServiceUnavailable)
+from pyrogram.errors import (FloodWait, InternalServerError, MessageIdInvalid,
+                             RPCError, ServiceUnavailable)
 from pyrogram.types import Message
 from pymongo import ReturnDocument
 
@@ -193,10 +223,10 @@ from SWAGGYMUSIC import app
 from SWAGGYMUSIC.core.mongo import mongodb
 from SWAGGYMUSIC.logging import LOGGER
 from SWAGGYMUSIC.utils.deletion_audit import archive_deletion, mark_deletion_result
-from SWAGGYMUSIC.utils import anonymous_policy, forward_policy, link_policy
-from SWAGGYMUSIC.utils.activity_logger import (_format_duration,
-                                               log_setdelay_change,
-                                               log_setgap_change)
+from SWAGGYMUSIC.utils import (anonymous_policy, approval_policy,
+                               bannedwords_policy, forward_policy, link_policy)
+from SWAGGYMUSIC.utils.logger import (_format_duration, log_channel_first_seen,
+                                      log_setdelay_change, log_setgap_change)
 from SWAGGYMUSIC.utils.database import (_ttl_date_from_unix,
                                         deletion_job_document,
                                         ensure_channel_indexes, jobs_db,
@@ -343,6 +373,16 @@ def _is_setforward_command(message: Message) -> bool:
     text = message.text or message.caption or ""
     return bool(re.match(r"(?i)^/setforward(?:@\w+)?(?:\s+.+?)?\s*$", text)) \
         and not forward_policy.is_forwarded(message)
+
+
+def _is_bannedwords_command(message: Message) -> bool:
+    text = message.text or message.caption or ""
+    return bool(re.match(r"(?i)^/bannedwords(?:@\w+)?(?:\s+.+?)?\s*$", text))
+
+
+def _is_approvalmode_command(message: Message) -> bool:
+    text = message.text or message.caption or ""
+    return bool(re.match(r"(?i)^/approvalmode(?:@\w+)?(?:\s+.+?)?\s*$", text))
 
 
 def _post_unix_time(message: Message) -> int:
@@ -1100,6 +1140,11 @@ async def _delete_gap_rejected_post(
                 original_post_time=post_time,
                 reason="GAP_REJECT_RETRY",
             )
+            # Deletion failed for now — report it separately (logger).
+            await mark_deletion_result(
+                chat_id, message_id, status="pending_retry",
+                detail=f"FloodWait {wait}s; retry queued as GAP_REJECT_RETRY",
+            )
             log.warning(
                 "gap_reject_delete FloodWait chat=%s msg=%s wait=%ss; retry queued for %s",
                 chat_id, message_id, wait, retry_at,
@@ -1109,12 +1154,23 @@ async def _delete_gap_rejected_post(
                 "gap_reject_delete FloodWait chat=%s msg=%s wait=%ss; could not queue retry: %s: %s",
                 chat_id, message_id, wait, type(queue_exc).__name__, queue_exc,
             )
+    except MessageIdInvalid:
+        # Telegram reports the post is already gone — nothing was deleted
+        # by this attempt (usually an admin removed it first).
+        await mark_deletion_result(
+            chat_id, message_id, status="not_deleted_or_already_absent",
+            detail="Telegram: MESSAGE_ID_INVALID — post already absent",
+        )
     except Exception as exc:
-        # Most common: MESSAGE_ID_INVALID / message already deleted by an
-        # admin. Not actionable, but log at INFO so suppression is visible.
+        # Most common: message already deleted by an admin. Not actionable,
+        # but log at INFO so suppression is visible.
         log.info(
             "gap_reject_delete failed chat=%s msg=%s: %s: %s",
             chat_id, message_id, type(exc).__name__, exc,
+        )
+        await mark_deletion_result(
+            chat_id, message_id, status="failed",
+            detail=f"SETGAP deletion failed: {type(exc).__name__}",
         )
 
 
@@ -1417,10 +1473,13 @@ async def _delete_worker():
                         source="AUTODELETE_WORKER",
                     )
                     deleted_count = await app.delete_messages(chat_id, message_id)
+                    outcome_status = (
+                        "deleted" if deleted_count or earlier_outcome_unknown
+                        else "not_deleted_or_already_absent"
+                    )
                     await mark_deletion_result(
                         chat_id, message_id,
-                        status=("deleted" if deleted_count or earlier_outcome_unknown
-                                else "not_deleted_or_already_absent"),
+                        status=outcome_status,
                         detail=f"delete_messages returned {deleted_count!r}",
                     )
                     # Structured deletion-reason log — SETDELAY_EXPIRED
@@ -1465,6 +1524,11 @@ async def _delete_worker():
                         "Channel auto-delete FloodWait for %s/%s: wait=%ss, rescheduling to %s",
                         chat_id, message_id, wait, retry_at,
                     )
+                    # Deletion failed for now — report it separately (logger).
+                    await mark_deletion_result(
+                        chat_id, message_id, status="pending_retry",
+                        detail=f"FloodWait {wait}s; delete rescheduled to {retry_at}",
+                    )
                     # Telegram refused THIS call, so it deleted nothing. If an
                     # earlier attempt's outcome is unknown, that attempt may
                     # still have deleted the post: keep the pending mark (the
@@ -1486,6 +1550,18 @@ async def _delete_worker():
                         "Channel auto-delete failed for %s/%s: %s: %s",
                         chat_id, message_id, error_name, exc,
                     )
+                    # Deletion failed — report it separately (logger).
+                    if isinstance(exc, MessageIdInvalid):
+                        await mark_deletion_result(
+                            chat_id, message_id,
+                            status="not_deleted_or_already_absent",
+                            detail="Telegram: MESSAGE_ID_INVALID — post already absent",
+                        )
+                    else:
+                        await mark_deletion_result(
+                            chat_id, message_id, status="failed",
+                            detail=f"Worker deletion failed: {error_name}",
+                        )
                     # A Telegram error answer (4xx) means THIS call was
                     # refused: it deleted nothing. Network errors, 5xx and
                     # anything else leave the outcome unknown, so the
@@ -1850,6 +1926,35 @@ async def autodelete_new_channel_post(_, message: Message):
             )
             return
 
+        # /BANNEDWORDS COORDINATION — the banned-words filter (group -24)
+        # has already run for this very update. A post it rejected (a banned
+        # word in the text or caption, or any item of an album it condemned)
+        # is never judged by the gap (so it can never become the reference)
+        # and never queued for /setdelay; its deletion (or FloodWait retry,
+        # reason BANNED_WORD_RETRY) is handled by the banned-words filter.
+        if bannedwords_policy.was_rejected(message.chat.id, message.id):
+            log.info(
+                "gap/delay skipped chat=%s msg=%s: rejected by banned-words filter",
+                message.chat.id, message.id,
+            )
+            return
+
+        # /APPROVALMODE COORDINATION — the approval-mode filter (group -23)
+        # has already run for this very update. A post it rejected (no
+        # approved username, or an item of an album it condemned) is never
+        # judged by the gap and never queued for /setdelay; its deletion is
+        # handled by the approval-mode filter.
+        if approval_policy.was_rejected(message.chat.id, message.id):
+            log.info(
+                "gap/delay skipped chat=%s msg=%s: rejected by approval-mode filter",
+                message.chat.id, message.id,
+            )
+            return
+
+        # LOGGER — channel information + ID, once per channel per process.
+        # Never raises and costs one bounded-LRU lookup for known channels.
+        await log_channel_first_seen(message.chat)
+
         setting = await settings_db.find_one({"chat_id": message.chat.id})
         if not setting:
             return
@@ -1862,7 +1967,9 @@ async def autodelete_new_channel_post(_, message: Message):
         is_command = (_is_setdelay_command(message)
                       or _is_setgap_command(message)
                       or _is_setlink_command(message)
-                      or _is_setforward_command(message))
+                      or _is_setforward_command(message)
+                      or _is_bannedwords_command(message)
+                      or _is_approvalmode_command(message))
 
         # Use the ORIGINAL Telegram post timestamp for gap calculations
         # (not time.time()) so the gap is measured from the actual post

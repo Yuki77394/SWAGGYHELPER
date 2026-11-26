@@ -58,7 +58,7 @@ from contextlib import suppress
 from pyrogram import filters
 from pyrogram.enums import (ButtonStyle, ChatMemberStatus, ChatType,
                             MessageServiceType)
-from pyrogram.errors import FloodWait, RPCError
+from pyrogram.errors import FloodWait, MessageIdInvalid, RPCError
 from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
                             InlineKeyboardMarkup, Message)
 
@@ -66,11 +66,16 @@ from SWAGGYMUSIC import app
 from SWAGGYMUSIC.logging import LOGGER
 from SWAGGYMUSIC.utils.deletion_audit import archive_deletion, mark_deletion_result
 from SWAGGYMUSIC.utils import link_policy
-from SWAGGYMUSIC.utils.activity_logger import log_setlink_change
+from SWAGGYMUSIC.utils.logger import log_setlink_change
 from SWAGGYMUSIC.utils.database import (remember_blocked_album,
                                         set_link_filter_enabled,
                                         settings_db, queue_deletion_job)
 from SWAGGYMUSIC.utils.permissions import verify_channel_admin
+from SWAGGYMUSIC.utils.channel_resolution import (
+    CHANNEL_INPUT_PROMPT,
+    ChannelResolutionError,
+    resolve_channel_input,
+)
 
 log = LOGGER(__name__)
 PREFIX = "setlink"
@@ -175,8 +180,7 @@ async def setlink_private_start(_, message: Message):
         SESSIONS[message.from_user.id] = {"step": "channel_id"}
     await message.reply_text(
         "🔗 <b>LINK RESTRICTION</b>\n\n"
-        "Please enter the <b>Channel ID</b> you want to manage.\n\n"
-        "Example: <code>-100123456789</code>",
+        + CHANNEL_INPUT_PROMPT,
         reply_markup=_cancel_menu(),
     )
 
@@ -275,10 +279,12 @@ async def setlink_channel_input(_, message: Message):
     if not session or session.get("step") != "channel_id":
         return
     raw = (message.text or message.caption or "").strip()
+    # Shared resolver: numeric ID, @username, public t.me link,
+    # private/approval invite link.
     try:
-        channel_id = int(raw)
-    except ValueError:
-        return await message.reply_text("❌ Invalid Channel ID. Send a numeric ID, e.g. <code>-100123456789</code>.")
+        channel_id, _resolved_chat = await resolve_channel_input(raw)
+    except ChannelResolutionError as exc:
+        return await message.reply_text(exc.user_message)
 
     ok, reason = await verify_channel_admin(channel_id, message.from_user.id)
     if not ok:
@@ -416,10 +422,23 @@ async def _delete_post(message: Message, *, reason: str) -> bool:
                 original_post_time=_post_time(message),
                 reason="LINK_REJECT_RETRY",
             )
+        with suppress(Exception):
+            await mark_deletion_result(
+                message.chat.id, message.id, status="pending_retry",
+                detail=f"FloodWait {wait}s; retry queued as LINK_REJECT_RETRY",
+            )
         log.warning(
             "link post delete FloodWait chat=%s message=%s wait=%ss; retry queued",
             message.chat.id, message.id, wait,
         )
+        return False
+    except MessageIdInvalid:
+        with suppress(Exception):
+            await mark_deletion_result(
+                message.chat.id, message.id,
+                status="not_deleted_or_already_absent",
+                detail="Telegram: MESSAGE_ID_INVALID — post already absent",
+            )
         return False
     log.info(
         "deletion reason=%s chat=%s msg=%s",
@@ -465,6 +484,12 @@ async def _delete_album_siblings(chat_id: int, media_group_id: int,
                     delete_at=int(time.time()) + wait,
                     original_post_time=int(time.time()),
                     reason="LINK_REJECT_RETRY",
+                )
+        for mid in ids:
+            with suppress(Exception):
+                await mark_deletion_result(
+                    chat_id, mid, status="pending_retry",
+                    detail=f"FloodWait {wait}s; retry queued as LINK_REJECT_RETRY",
                 )
         log.warning(
             "link album delete FloodWait chat=%s album=%s wait=%ss; retries queued",

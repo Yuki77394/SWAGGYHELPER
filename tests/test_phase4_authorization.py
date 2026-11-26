@@ -422,15 +422,23 @@ class TestOwnerOnlyProtection:
     """Owner-only commands (currently none beyond SUDO) remain protected."""
 
     def test_logger_command_is_sudo_only(self):
-        """The /logger command filter must include & SUDOERS."""
-        from SWAGGYMUSIC.plugins.sudo import logger as logger_mod
-        import inspect
+        """The old /logger enable|disable control was REMOVED with the old
+        logger: the centralized logger (SWAGGYMUSIC.utils.logger) is always
+        on when config.LOGGER_ID is configured, and no plugin may toggle it
+        off any more."""
+        import importlib.util
 
-        # Find the handler's filter by inspecting the decorator.
-        # The handler is registered with @app.on_message(filters.command(["logger"]) & SUDOERS).
-        # We verify by checking that SUDOERS is imported and used in the module.
-        from SWAGGYMUSIC.misc import SUDOERS
-        assert SUDOERS is not None, "SUDOERS filter must be available"
+        assert importlib.util.find_spec("SWAGGYMUSIC.plugins.sudo.logger") is None, \
+            "plugins/sudo/logger.py (the /logger toggle) must not exist any more"
+        assert importlib.util.find_spec("SWAGGYMUSIC.utils.activity_logger") is None, \
+            "utils/activity_logger.py (the old activity logger) must not exist any more"
+
+        # The centralized logger exposes no master-toggle entry points.
+        from SWAGGYMUSIC.utils import logger as logger_mod
+
+        for forbidden in ("is_on_off", "add_on", "add_off"):
+            assert not hasattr(logger_mod, forbidden), \
+                f"the centralized logger must not expose {forbidden}()"
 
     async def test_owner_can_pass_is_owner_check(self):
         """The owner (user_id=1 per conftest) passes is_owner."""

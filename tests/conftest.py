@@ -178,7 +178,9 @@ import SWAGGYMUSIC.utils.deletion_audit as _audit_mod  # noqa: E402
 _db_mod.settings_db = _mock_mongodb.autodelete_settings
 _db_mod.jobs_db = _mock_mongodb.autodelete_jobs
 _db_mod.audit_db = _mock_mongodb.deletion_audit_logs
+_db_mod.delivery_db = _mock_mongodb.deletion_log_delivery
 _audit_mod.audit_db = _mock_mongodb.deletion_audit_logs
+_audit_mod.delivery_db = _mock_mongodb.deletion_log_delivery
 # Re-bind all the other collections too.
 _db_mod.authdb = _mock_mongodb.adminauth
 _db_mod.authuserdb = _mock_mongodb.authuser
@@ -209,6 +211,14 @@ _ad.jobs_db = _mock_mongodb.autodelete_jobs
 
 import SWAGGYMUSIC.plugins.bot.setconfig as _sc  # noqa: E402
 _sc.settings_db = _mock_mongodb.autodelete_settings
+
+# Re-bind settings_db in the new moderation plugins (same rationale as
+# autodelete/setconfig above).
+import SWAGGYMUSIC.plugins.misc.bannedwords as _bw  # noqa: E402
+_bw.settings_db = _mock_mongodb.autodelete_settings
+
+import SWAGGYMUSIC.plugins.misc.approvalmode as _am  # noqa: E402
+_am.settings_db = _mock_mongodb.autodelete_settings
 
 # ---------------------------------------------------------------------------
 # 5. SUDOERS filter — seed with the owner + a test sudoer.
@@ -300,7 +310,7 @@ def clean_collections():
     """Drop all test collections before each test that uses this fixture."""
     for col_name in [
         "autodelete_settings", "autodelete_jobs", "createpost_sessions",
-        "sudoers", "onoffper",
+        "sudoers", "onoffper", "deletion_audit_logs",
     ]:
         try:
             asyncio.get_event_loop().run_until_complete(

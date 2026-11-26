@@ -7,11 +7,13 @@
 #
 # Help panel — standalone channel-management build.
 #
-# Six categories in 3 rows x 2 buttons: the original 2 x 2 plus the
-# Link Restriction / Forward Post Remover row (navigation row below):
+# Eight categories in 4 rows x 2 buttons: the original 2 x 2, the
+# Link Restriction / Forward Post Remover row, and the Approval Mode /
+# Banned Words row (navigation row below):
 #     hb1 — Set Delay      (/setdelay)      hb2 — Set Gap        (/setgap)
 #     hb3 — Create Post    (/createpost)    hb4 — Anonymous Post (/setanonymous)
 #     hb5 — Link Restriction (/setlink)     hb6 — Forward Remover (/setforward)
+#     hb7 — Approval Mode  (/approvalmode)  hb8 — Banned Words   (/bannedwords)
 # Music-only categories (Play, VPlay, CPlay, Pause/Resume/Skip/Stop, Queue,
 # Autoplay, Filters, Thumbnails, Sudo, VC Logger, etc.) have been removed.
 # Premium custom-emoji icons have been removed from buttons because they
@@ -76,6 +78,18 @@ def help_pannel(_, START: Union[bool, int] = None):
                 InlineKeyboardButton(
                     text=_["H_B_6"],
                     callback_data="help_callback hb6",
+                    style=ButtonStyle.PRIMARY,
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=_["H_B_7"],
+                    callback_data="help_callback hb7",
+                    style=ButtonStyle.PRIMARY,
+                ),
+                InlineKeyboardButton(
+                    text=_["H_B_8"],
+                    callback_data="help_callback hb8",
                     style=ButtonStyle.PRIMARY,
                 ),
             ],

@@ -21,7 +21,7 @@ async def test_retry_keeps_original_reason_and_does_not_duplicate_forward_or_log
     message = SimpleNamespace(
         id=91001,
         empty=False,
-        chat=SimpleNamespace(id=-1006660001, username="main_channel"),
+        chat=SimpleNamespace(id=-1006660001, username="main_channel", title="Main Channel"),
         text="audit test",
         caption=None,
         media=None,
@@ -39,11 +39,21 @@ async def test_retry_keeps_original_reason_and_does_not_duplicate_forward_or_log
         -1006660001, 91001, reason="SETDELAY_EXPIRED",
         source="AUTODELETE_WORKER", message=message,
     )
-    assert first["status"] == "complete"
+    # The archive forward happened; the LOGGER_ID "POST DELETED" log is
+    # emitted by mark_deletion_result (centralized logger), not here.
+    assert first["status"] == "forwarded"
+    app.send_message.assert_not_awaited()
+
+    # Telegram confirms the deletion → exactly ONE deletion log.
     await audit.mark_deletion_result(
         -1006660001, 91001, status="deleted", detail="test confirmed"
     )
-    app.edit_message_text.assert_awaited_once()
+    app.edit_message_text.assert_not_awaited()  # old edit-on-result flow is gone
+    assert app.send_message.await_count == 1
+    logged_text = app.send_message.await_args.kwargs.get("text") or app.send_message.await_args.args[-1]
+    assert "POST DELETED" in logged_text
+    assert "Main Channel" in logged_text
+    assert "SETDELAY" in logged_text or "auto-delete" in logged_text.lower()
 
     second = await audit.archive_deletion(
         -1006660001, 91001, reason="SETDELAY_RETRY",
@@ -60,9 +70,87 @@ async def test_retry_keeps_original_reason_and_does_not_duplicate_forward_or_log
     assert record["source"] == "AUTODELETE_WORKER"
     assert record["last_attempt_reason"] == "SETDELAY_RETRY"
     assert record["audit_message_id"] == 92001
-    assert record["log_message_id"] == 93001
+    assert record["log_message_id"] == 93001  # mirrored delivery outcome
     assert record["deletion_status"] == "DELETED"
     assert record.get("deleted_at") is not None
+    # The MongoDB delivery record is the source of truth: sent, with the
+    # Telegram message id stored on it.
+    delivery = await mock_db.deletion_log_delivery.find_one(
+        {"event_key": "-1006660001:91001", "kind": "deleted"},
+    )
+    assert delivery["status"] == "sent"
+    assert delivery["log_message_id"] == 93001
+
+
+async def test_mark_deletion_result_never_duplicates_the_deleted_log(
+    monkeypatch, mock_db,
+):
+    """Two mark_deletion_result calls for one post → ONE deletion log."""
+    import config
+    from SWAGGYMUSIC import app
+    from SWAGGYMUSIC.utils import deletion_audit as audit
+
+    monkeypatch.setattr(config, "AUDIT_CHANNEL_ID", 0, raising=False)
+    monkeypatch.setattr(config, "LOGGER_ID", -1007770002, raising=False)
+    audit.audit_db = mock_db.deletion_audit_logs
+
+    message = SimpleNamespace(
+        id=91003, empty=False,
+        chat=SimpleNamespace(id=-1006660003, username="main_channel", title="Ch Three"),
+        text="dup log test", caption=None, media=None, date=None,
+        from_user=None, sender_chat=None, author_signature=None,
+    )
+    app.get_messages = AsyncMock(return_value=message)
+    app.send_message = AsyncMock(return_value=SimpleNamespace(id=93003))
+
+    await audit.archive_deletion(
+        -1006660003, 91003, reason="GAP_REJECT", source="SETGAP", message=message,
+    )
+    await audit.mark_deletion_result(
+        -1006660003, 91003, status="deleted", detail="first",
+    )
+    await audit.mark_deletion_result(
+        -1006660003, 91003, status="deleted", detail="second",
+    )
+    assert app.send_message.await_count == 1
+
+
+async def test_failed_deletion_is_reported_separately(monkeypatch, mock_db):
+    """A pending-retry outcome logs PENDING RETRY — not DELETED."""
+    import config
+    from SWAGGYMUSIC import app
+    from SWAGGYMUSIC.utils import deletion_audit as audit
+
+    monkeypatch.setattr(config, "AUDIT_CHANNEL_ID", 0, raising=False)
+    monkeypatch.setattr(config, "LOGGER_ID", -1007770003, raising=False)
+    audit.audit_db = mock_db.deletion_audit_logs
+
+    message = SimpleNamespace(
+        id=91004, empty=False,
+        chat=SimpleNamespace(id=-1006660004, username="main_channel", title="Ch Four"),
+        text="retry test", caption=None, media=None, date=None,
+        from_user=None, sender_chat=None, author_signature=None,
+    )
+    app.get_messages = AsyncMock(return_value=message)
+    app.send_message = AsyncMock(return_value=SimpleNamespace(id=93004))
+
+    await audit.archive_deletion(
+        -1006660004, 91004, reason="LINK_BLOCKED", source="SETLINK", message=message,
+    )
+    await audit.mark_deletion_result(
+        -1006660004, 91004, status="pending_retry", detail="FloodWait 42s",
+    )
+    assert app.send_message.await_count == 1
+    logged_text = app.send_message.await_args.kwargs.get("text") or app.send_message.await_args.args[-1]
+    assert "RETRY" in logged_text
+    assert "DELETED IN CHANNEL" not in logged_text
+    record = await mock_db.deletion_audit_logs.find_one({"event_key": "-1006660004:91004"})
+    assert record["deletion_status"] == "PENDING_RETRY"
+    delivery = await mock_db.deletion_log_delivery.find_one(
+        {"event_key": "-1006660004:91004", "kind": "pending_retry"},
+    )
+    assert delivery["status"] == "sent"
+    assert delivery["log_message_id"] == 93004
 
 
 async def test_ambiguous_forward_attempt_is_not_forwarded_twice(monkeypatch, mock_db):

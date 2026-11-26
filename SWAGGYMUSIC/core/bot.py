@@ -5,12 +5,17 @@
 # Please see < https://github.com/Yuki77394/SWAGGYHELPER/blob/main/LICENSE >
 # All rights reserved.
 
-from pyrogram import Client, errors
+from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus, ParseMode
 
 import config
 
 from ..logging import LOGGER
+
+
+# Background tasks spawned by start(); kept referenced so asyncio does
+# not garbage-collect them mid-flight.
+_BACKGROUND_TASKS = set()
 
 
 class Alone(Client):
@@ -33,25 +38,38 @@ class Alone(Client):
         self.username = self.me.username
         self.mention = self.me.mention
 
+        # Centralized logger — BOT STARTED event (the only logger-group
+        # send outside the logger helpers is none: everything routes
+        # through SWAGGYMUSIC.utils.logger).  The delivery gate keeps the
+        # original semantics: an unreachable logger group aborts boot.
+        started = False
         try:
-            await self.send_message(
-                chat_id=config.LOGGER_ID,
-                text=(
-                    f"<u><b>» {self.mention} ʙᴏᴛ sᴛᴀʀᴛᴇᴅ :</b></u>\n\n"
-                    f"ɪᴅ : <code>{self.id}</code>\n"
-                    f"ɴᴀᴍᴇ : {self.name}\n"
-                    f"ᴜsᴇʀɴᴀᴍᴇ : @{self.username}"
-                ),
-            )
-        except (errors.ChannelInvalid, errors.PeerIdInvalid):
-            LOGGER(__name__).error(
-                "Bot has failed to access the log group/channel. Make sure that you have added your bot to your log group/channel."
-            )
-            exit()
-        except Exception as ex:
-            LOGGER(__name__).error(
-                f"Bot has failed to access the log group/channel.\n  Reason : {type(ex).__name__}."
-            )
+            # Imported lazily: importing SWAGGYMUSIC.utils at module load
+            # would create a circular import while the package is still
+            # initialising (this file is imported by SWAGGYMUSIC.__init__).
+            from ..utils.logger import log_bot_started
+
+            started = await log_bot_started(self)
+        except Exception:
+            started = False
+        if not started:
+            try:
+                import config as _cfg
+                if not _cfg.LOGGER_ID:
+                    LOGGER(__name__).error(
+                        "LOGGER_ID is not configured — set it to the chat ID "
+                        "of your log group/channel and add the bot there."
+                    )
+                else:
+                    LOGGER(__name__).error(
+                        "Bot has failed to access the log group/channel. Make "
+                        "sure that you have added your bot to your log "
+                        "group/channel and promoted it as an admin."
+                    )
+            except Exception:
+                LOGGER(__name__).error(
+                    "Bot has failed to access the log group/channel."
+                )
             exit()
 
         a = await self.get_chat_member(config.LOGGER_ID, self.id)
@@ -93,6 +111,41 @@ class Alone(Client):
                 exit()
 
         LOGGER(__name__).info(f"Channel-management Bot Started as {self.name}")
+
+        # Recover deletion logs that a previous process left interrupted
+        # (crashed between the Telegram send and its delivery bookkeeping).
+        # Fire-and-forget: boot never waits on it and it never raises — a
+        # recovery that cannot run must not keep the bot offline.
+        try:
+            import asyncio
+
+            from ..utils.deletion_audit import recover_interrupted_deletion_logs
+
+            task = asyncio.get_running_loop().create_task(
+                recover_interrupted_deletion_logs()
+            )
+            _BACKGROUND_TASKS.add(task)
+            task.add_done_callback(_BACKGROUND_TASKS.discard)
+        except Exception:
+            LOGGER(__name__).warning(
+                "Interrupted-deletion-log recovery could not be scheduled."
+            )
+
+        # Periodic delivery-retry worker: failed / uncertain / stale-claimed
+        # delivery records are re-swept from MongoDB on a fixed cadence with
+        # per-record exponential backoff — recovery no longer depends on a
+        # restart.  Fire-and-forget, idempotent per process, never raises.
+        try:
+            from ..utils.deletion_audit import start_delivery_retry_worker
+
+            retry_task = start_delivery_retry_worker()
+            if retry_task is not None:
+                _BACKGROUND_TASKS.add(retry_task)
+                retry_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        except Exception:
+            LOGGER(__name__).warning(
+                "Periodic delivery-retry worker could not be scheduled."
+            )
 
     async def stop(self):
         await super().stop()

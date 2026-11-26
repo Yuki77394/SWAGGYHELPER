@@ -127,6 +127,7 @@ sudo system, banned-user filter, and the autodelete/setgap collections.
 
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple, Union
+import re
 
 from pymongo import ASCENDING, ReturnDocument
 from pymongo.errors import (
@@ -162,6 +163,13 @@ usersdb = mongodb.tgusersdb
 settings_db = mongodb.autodelete_settings
 jobs_db = mongodb.autodelete_jobs
 audit_db = mongodb.deletion_audit_logs
+
+# Deletion-log DELIVERY state (the centralized logger's persistent
+# outbox).  One document per (event_key, log kind): MongoDB is the
+# source of truth for whether a deletion log / archive-failure alert
+# still needs to be sent to the logger group — startup recovery reads
+# only this collection and never scans Telegram history.
+delivery_db = mongodb.deletion_log_delivery
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +417,32 @@ async def ensure_channel_indexes() -> None:
             f"Failed to initialize deletion audit indexes: {type(exc).__name__}: {exc}"
         ) from exc
 
+    # ─── 9. deletion-log delivery state indexes ─────────────────────────
+    # One delivery record per (event_key, log kind).  The unique compound
+    # index is the backbone of the atomic claims: concurrent workers can
+    # never create two delivery records for the same event, and the
+    # find_one_and_update claims transition exactly one document.  The
+    # status index keeps the startup recovery sweep cheap — it reads only
+    # this collection (never Telegram history).
+    try:
+        await delivery_db.create_index(
+            [("event_key", ASCENDING), ("kind", ASCENDING)],
+            unique=True,
+            name="event_key_kind_unique",
+        )
+        await delivery_db.create_index(
+            [("status", ASCENDING), ("lease_expires_at", ASCENDING)],
+            name="status_lease_idx",
+        )
+    except Exception as exc:
+        # Non-fatal: the atomic claims work without the index (they filter
+        # on the same fields), the index only keeps queries fast and adds
+        # a uniqueness guarantee on a well-formed single-instance deploy.
+        log.warning(
+            "deletion-log delivery index creation failed (non-fatal): %s: %s",
+            type(exc).__name__, exc,
+        )
+
 
 async def _ensure_ttl_index_on_expires_at() -> None:
     """Ensure ``expires_at`` has a TTL index with ``expireAfterSeconds=0``.
@@ -604,9 +638,11 @@ async def set_gap_duration(chat_id: int, seconds: int) -> Tuple[str, int]:
 async def delete_settings_if_unused(chat_id: int) -> bool:
     """Delete a channel's settings document only if NO feature uses it.
 
-    /setgap, /setdelay, /setanonymous, /setlink and /setforward all live in
-    this document, so it may only go when all five are off. Done as one
-    conditional delete so a feature enabled concurrently is never wiped.
+    /setgap, /setdelay, /setanonymous, /setlink, /setforward, Approval
+    Mode and Banned Words all live in this document, so it may only go
+    when ALL of them are off and both configuration lists (approved
+    usernames, banned words) are empty. Done as one conditional delete so
+    a feature enabled concurrently is never wiped.
     """
     result = await settings_db.delete_one({
         "chat_id": chat_id,
@@ -617,6 +653,10 @@ async def delete_settings_if_unused(chat_id: int) -> bool:
         "anonymous_filter_enabled": {"$ne": True},
         "link_filter_enabled": {"$ne": True},
         "forward_filter_enabled": {"$ne": True},
+        "approval_mode_enabled": {"$ne": True},
+        "approval_usernames.0": {"$exists": False},
+        "banned_words_enabled": {"$ne": True},
+        "banned_words.0": {"$exists": False},
     })
     return bool(result.deleted_count)
 
@@ -989,3 +1029,282 @@ async def delete_authuser(chat_id: int, name: str) -> bool:
         upsert=True,
     )
     return True
+
+
+# ---------------------------------------------------------------------------
+# Approval Mode + Banned Words — channel-specific moderation settings.
+#
+# They live in the SAME autodelete_settings document as /setgap, /setdelay,
+# /setanonymous, /setlink and /setforward (no extra collections, no
+# duplicated settings storage — the existing project convention). Fields:
+#
+#   approval_mode_enabled: <bool>       # present only while enabled
+#   approval_usernames:    [<str>, ...] # newest APPROVAL_USERNAMES_LIMIT,
+#                                       # lowercase, without "@"
+#   approval_blocked_albums: [<int>]    # newest 50 album ids condemned by
+#                                       # Approval Mode (whole-album rule)
+#   banned_words_enabled:  <bool>       # present only while enabled
+#   banned_words:          [<str>, ...] # newest BANNED_WORDS_LIMIT,
+#                                       # lowercase, phrases allowed
+#   banned_blocked_albums: [<int>]      # newest 50 album ids condemned by
+#                                       # the Banned Words filter
+#
+# All fields survive restarts; the lists also survive a feature DISABLE so
+# re-enabling restores the previous configuration (enable/disable is a
+# separate control from add/remove by design).
+# ---------------------------------------------------------------------------
+
+APPROVAL_USERNAMES_LIMIT = 100
+BANNED_WORDS_LIMIT = 100
+APPROVAL_BLOCKED_ALBUMS_LIMIT = 50
+BANNED_BLOCKED_ALBUMS_LIMIT = 50
+
+# Telegram handle shape (generous): 3-64 of letters/digits/underscore.
+_TELEGRAM_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
+
+# A banned word/phrase: trimmed, 1-64 chars, single line.
+_MAX_WORD_LENGTH = 64
+
+
+def normalize_username(value) -> Optional[str]:
+    """``@User``/``user`` → ``user`` (lowercase, no @), or None if invalid.
+
+    Whole-handle validation is what guarantees Approval Mode never
+    matches partially: ``@john`` can never match an entry ``jo``.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.startswith("@"):
+        text = text[1:]
+    text = text.strip()
+    if not text or not _TELEGRAM_USERNAME_RE.match(text):
+        return None
+    return text.lower()
+
+
+def normalize_banned_word(value) -> Optional[str]:
+    """Collapse whitespace, lowercase, length-check. None when invalid."""
+    if value is None:
+        return None
+    text = " ".join(str(value).split()).lower()
+    if not text or len(text) > _MAX_WORD_LENGTH:
+        return None
+    return text
+
+
+async def set_approval_mode_enabled(chat_id: int, enabled: bool) -> str:
+    """Enable / disable APPROVAL MODE for one channel.
+
+    Returns "ENABLED", "DISABLED" or "NO_CHANGE". Disabling keeps the
+    approved-username list (re-enabling restores it) and removes the
+    settings document when no other feature uses it.
+    """
+    chat_id = int(chat_id)
+    if await settings_db.find_one(
+        {"chat_id": chat_id, "approval_mode_enabled": bool(enabled)}, {"_id": 1},
+    ):
+        return "NO_CHANGE"
+    if enabled:
+        await settings_db.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id, "approval_mode_enabled": True}},
+            upsert=True,
+        )
+        return "ENABLED"
+    result = await settings_db.update_one(
+        {"chat_id": chat_id, "approval_mode_enabled": True},
+        {"$unset": {"approval_mode_enabled": "", "approval_blocked_albums": ""}},
+    )
+    if not result.modified_count:
+        return "NO_CHANGE"
+    await delete_settings_if_unused(chat_id)
+    return "DISABLED"
+
+
+async def get_approval_usernames(chat_id: int) -> List[str]:
+    """The channel's approved usernames (lowercase, without @)."""
+    doc = await settings_db.find_one(
+        {"chat_id": int(chat_id)}, {"approval_usernames": 1},
+    )
+    return [str(u) for u in (doc or {}).get("approval_usernames") or []]
+
+
+async def add_approval_usernames(
+    chat_id: int, usernames: List[str],
+) -> Tuple[List[str], List[str]]:
+    """Add approved usernames. Returns ``(added, skipped)``.
+
+    Duplicates and invalid handles are skipped (never written twice).
+    """
+    chat_id = int(chat_id)
+    added: List[str] = []
+    skipped: List[str] = []
+    current = set(await get_approval_usernames(chat_id))
+    for raw in usernames or []:
+        handle = normalize_username(raw)
+        if handle is None:
+            skipped.append(str(raw))
+            continue
+        if handle in current:
+            skipped.append(raw)
+            continue
+        current.add(handle)
+        added.append(handle)
+    if added:
+        await settings_db.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id},
+             "$push": {"approval_usernames": {
+                 "$each": added, "$position": 0,
+                 "$slice": APPROVAL_USERNAMES_LIMIT,
+             }}},
+            upsert=True,
+        )
+    return added, skipped
+
+
+async def remove_approval_username(chat_id: int, username: str) -> bool:
+    """Remove one approved username. True when it was on the list."""
+    handle = normalize_username(username)
+    if handle is None:
+        return False
+    result = await settings_db.update_one(
+        {"chat_id": int(chat_id), "approval_usernames": handle},
+        {"$pull": {"approval_usernames": handle}},
+    )
+    if getattr(result, "modified_count", 0):
+        await delete_settings_if_unused(int(chat_id))
+        return True
+    return False
+
+
+async def clear_approval_usernames(chat_id: int) -> bool:
+    """Remove every approved username. True when the list was non-empty."""
+    result = await settings_db.update_one(
+        {"chat_id": int(chat_id), "approval_usernames.0": {"$exists": True}},
+        {"$unset": {"approval_usernames": ""}},
+    )
+    if getattr(result, "modified_count", 0):
+        await delete_settings_if_unused(int(chat_id))
+        return True
+    return False
+
+
+async def remember_approval_blocked_album(chat_id: int, media_group_id: int) -> None:
+    """Persist a condemned album id (Approval Mode whole-album rule)."""
+    await settings_db.update_one(
+        {"chat_id": int(chat_id)},
+        {"$push": {"approval_blocked_albums": {
+            "$each": [int(media_group_id)],
+            "$slice": -APPROVAL_BLOCKED_ALBUMS_LIMIT,
+        }}},
+        upsert=True,
+    )
+
+
+async def set_banned_words_enabled(chat_id: int, enabled: bool) -> str:
+    """Enable / disable the BANNED WORDS filter for one channel.
+
+    Returns "ENABLED", "DISABLED" or "NO_CHANGE". Disabling keeps the
+    word list (re-enabling restores it) and removes the settings document
+    when no other feature uses it.
+    """
+    chat_id = int(chat_id)
+    if await settings_db.find_one(
+        {"chat_id": chat_id, "banned_words_enabled": bool(enabled)}, {"_id": 1},
+    ):
+        return "NO_CHANGE"
+    if enabled:
+        await settings_db.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id, "banned_words_enabled": True}},
+            upsert=True,
+        )
+        return "ENABLED"
+    result = await settings_db.update_one(
+        {"chat_id": chat_id, "banned_words_enabled": True},
+        {"$unset": {"banned_words_enabled": "", "banned_blocked_albums": ""}},
+    )
+    if not result.modified_count:
+        return "NO_CHANGE"
+    await delete_settings_if_unused(chat_id)
+    return "DISABLED"
+
+
+async def get_banned_words(chat_id: int) -> List[str]:
+    """The channel's banned words/phrases (lowercase)."""
+    doc = await settings_db.find_one(
+        {"chat_id": int(chat_id)}, {"banned_words": 1},
+    )
+    return [str(w) for w in (doc or {}).get("banned_words") or []]
+
+
+async def add_banned_words(
+    chat_id: int, words: List[str],
+) -> Tuple[List[str], List[str]]:
+    """Add banned words/phrases. Returns ``(added, skipped)``."""
+    chat_id = int(chat_id)
+    added: List[str] = []
+    skipped: List[str] = []
+    current = set(await get_banned_words(chat_id))
+    for raw in words or []:
+        word = normalize_banned_word(raw)
+        if word is None:
+            skipped.append(str(raw))
+            continue
+        if word in current:
+            skipped.append(raw)
+            continue
+        current.add(word)
+        added.append(word)
+    if added:
+        await settings_db.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id},
+             "$push": {"banned_words": {
+                 "$each": added, "$position": 0,
+                 "$slice": BANNED_WORDS_LIMIT,
+             }}},
+            upsert=True,
+        )
+    return added, skipped
+
+
+async def remove_banned_word(chat_id: int, word: str) -> bool:
+    """Remove one banned word/phrase. True when it was on the list."""
+    normalized = normalize_banned_word(word)
+    if normalized is None:
+        return False
+    result = await settings_db.update_one(
+        {"chat_id": int(chat_id), "banned_words": normalized},
+        {"$pull": {"banned_words": normalized}},
+    )
+    if getattr(result, "modified_count", 0):
+        await delete_settings_if_unused(int(chat_id))
+        return True
+    return False
+
+
+async def clear_banned_words(chat_id: int) -> bool:
+    """Remove every banned word. True when the list was non-empty."""
+    result = await settings_db.update_one(
+        {"chat_id": int(chat_id), "banned_words.0": {"$exists": True}},
+        {"$unset": {"banned_words": ""}},
+    )
+    if getattr(result, "modified_count", 0):
+        await delete_settings_if_unused(int(chat_id))
+        return True
+    return False
+
+
+async def remember_banned_blocked_album(chat_id: int, media_group_id: int) -> None:
+    """Persist a condemned album id (Banned Words whole-album rule)."""
+    await settings_db.update_one(
+        {"chat_id": int(chat_id)},
+        {"$push": {"banned_blocked_albums": {
+            "$each": [int(media_group_id)],
+            "$slice": -BANNED_BLOCKED_ALBUMS_LIMIT,
+        }}},
+        upsert=True,
+    )

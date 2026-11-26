@@ -95,7 +95,12 @@ from SWAGGYMUSIC.logging import LOGGER
 from SWAGGYMUSIC.misc import SUDOERS
 from SWAGGYMUSIC.utils import schedule_time as st
 from SWAGGYMUSIC.utils import scheduled_posts as store
-from SWAGGYMUSIC.utils.activity_logger import log_schedule_change
+from SWAGGYMUSIC.utils.logger import log_schedule_change
+from SWAGGYMUSIC.utils.channel_resolution import (
+    CHANNEL_INPUT_PROMPT,
+    ChannelResolutionError,
+    resolve_channel_input,
+)
 from SWAGGYMUSIC.utils.permissions import is_sudo, verify_channel_admin
 from SWAGGYMUSIC.utils.schedule_content import (ContentError,
                                                 custom_emoji_delivery,
@@ -198,8 +203,7 @@ def _daily_label(doc_or_time: Any) -> str:
 
 ASK_CHANNEL_TEXT = (
     "🗓 <b>" + _sc("Scheduled Posts") + "</b>\n\n"
-    "Send the Channel ID whose scheduled posts you want to manage.\n\n"
-    "<i>Example: <code>-1001234567890</code></i>"
+    + CHANNEL_INPUT_PROMPT
 )
 HOME_TEXT = (
     "🗓 <b>" + _sc("Scheduled Posts") + "</b>\n\n"
@@ -208,7 +212,7 @@ HOME_TEXT = (
     "📋 <b>Manage</b> — see a channel's schedules: edit, pause, resume, "
     "reschedule, cancel or delete them.\n\n"
     "All times are IST (Asia/Kolkata).\n"
-    "<i>Tip: send a Channel ID now to open its schedules directly.</i>"
+    "<i>Tip: send a channel — its @username, a t.me link or its ID — to open its schedules directly.</i>"
 )
 _KIND_HEADERS = {
     store.TYPE_ONCE: "📌 <b>" + _sc("One-Time Schedule") + "</b>",
@@ -328,16 +332,6 @@ def _authorized(user: Any) -> bool:
     return isinstance(user_id, int) and is_sudo(user_id)
 
 
-def _parse_channel_id(text: str) -> Optional[int]:
-    raw = (text or "").strip()
-    if not raw.startswith("-100") or not raw[1:].isdigit() or len(raw) < 8:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return None
-
-
 async def _check_channel(channel_id: int, user_id: int) -> Tuple[bool, Any, Optional[str]]:
     """(ok, chat, reason): a channel where the bot posts and the admin manages."""
     try:
@@ -351,9 +345,9 @@ async def _check_channel(channel_id: int, user_id: int) -> Tuple[bool, Any, Opti
         )
     if getattr(chat, "type", None) != ChatType.CHANNEL:
         return False, None, (
-            "❌ <b>That ID is not a channel.</b>\n\n"
-            "Scheduled posts work in channels. Send a channel ID such as "
-            "<code>-1001234567890</code>."
+            "❌ <b>That is not a channel.</b>\n\n"
+            "Scheduled posts work in channels. Send a channel — its @username, "
+            "a t.me link, or its ID such as <code>-1001234567890</code>."
         )
     ok, reason = await verify_channel_admin(
         channel_id, user_id, require_delete=False, require_post=True,
@@ -401,8 +395,7 @@ def render_ask_channel(session: Dict[str, Any]) -> Tuple[str, InlineKeyboardMark
     if session.get("purpose") == "create" and kind in _KIND_HEADERS:
         text = (
             f"{_KIND_HEADERS[kind]}\n\n"
-            "Send the Channel ID where the post should be published.\n\n"
-            "<i>Example: <code>-1001234567890</code></i>"
+            + CHANNEL_INPUT_PROMPT
         )
     else:
         text = ASK_CHANNEL_TEXT
@@ -1094,13 +1087,14 @@ async def handle_input(message: Message) -> bool:
 
 
 async def _on_channel_input(message: Message, session: Dict[str, Any]) -> None:
-    channel_id = _parse_channel_id(message.text or message.caption or "")
-    if channel_id is None:
-        await message.reply_text(
-            "❌ <b>Invalid Channel ID.</b>\n\nSend the numeric ID of a channel, for "
-            "example <code>-1001234567890</code>.",
-            reply_markup=_retry_markup(),
+    # Shared resolver: numeric ID, @username, public t.me link,
+    # private/approval invite link — one mechanism for every feature.
+    try:
+        channel_id, _resolved_chat = await resolve_channel_input(
+            message.text or message.caption or "",
         )
+    except ChannelResolutionError as exc:
+        await message.reply_text(exc.user_message, reply_markup=_retry_markup())
         return
     ok, chat, reason = await _check_channel(channel_id, message.from_user.id)
     if not ok:
