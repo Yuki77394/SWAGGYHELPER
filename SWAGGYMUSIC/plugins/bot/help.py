@@ -7,14 +7,12 @@
 #
 # /help handler — standalone channel-management build.
 #
-# The Help panel exposes the eight channel-management features
-# (4 rows x 2 buttons):
+# The Help panel exposes the six channel-management features
+# (3 rows x 2 buttons):
 #     Set Delay   (hb1)      Set Gap        (hb2)
 #     Create Post (hb3)      Anonymous Post (hb4, /setanonymous)
 #     Link Restriction (hb5, /setlink)
 #     Forward Post Remover (hb6, /setforward)
-#     Approval Mode (hb7, /approvalmode)
-#     Banned Words (hb8, /bannedwords)
 # All music-related buttons and helper pages have been removed.
 
 from typing import Union
@@ -116,8 +114,6 @@ async def helper_cb(client, CallbackQuery, _):
         "hb4": helpers.HELP_4,
         "hb5": helpers.HELP_5,
         "hb6": helpers.HELP_6,
-        "hb7": helpers.HELP_7,
-        "hb8": helpers.HELP_8,
     }.get(cb)
     if page is not None:
         await _edit_callback_message(CallbackQuery, page, reply_markup=keyboard)

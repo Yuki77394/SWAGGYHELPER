@@ -33,19 +33,13 @@ from pyrogram.types import (
 import config
 from SWAGGYMUSIC import app
 from SWAGGYMUSIC.logging import LOGGER
-from SWAGGYMUSIC.utils.logger import (log_createpost_attempt,
-                                      log_createpost_published)
+from SWAGGYMUSIC.utils.activity_logger import log_createpost_attempt
 from SWAGGYMUSIC.utils.createpost_sessions import (
     delete_session as _db_delete_session,
     load_session as _db_load_session,
     save_session as _db_save_session,
 )
 from SWAGGYMUSIC.utils.permissions import verify_channel_admin
-from SWAGGYMUSIC.utils.channel_resolution import (
-    CHANNEL_INPUT_PROMPT,
-    ChannelResolutionError,
-    resolve_channel_input,
-)
 from SWAGGYMUSIC.utils.user_resolution import (
     InvalidUserIdInput,
     UserResolutionError,
@@ -716,12 +710,14 @@ async def createpost_callbacks(_, query: CallbackQuery):
             if selected_type == "hidden":
                 await query.message.edit_text(
                     "<b>🎬 Hɪᴅᴅᴇɴ Pʀᴇᴠɪᴇᴡ</b>\n\n"
-                    + CHANNEL_INPUT_PROMPT
+                    "Sᴇɴᴅ ᴛʜᴇ <b>Cʜᴀᴛ ID</b> ᴡʜᴇʀᴇ ʏᴏᴜ ᴡᴀɴᴛ ᴛʜᴇ ᴘᴏsᴛ ᴛᴏ ʙᴇ sᴇɴᴛ.\n\n"
+                    "<i>Example: -1001234567890</i>"
                 )
             else:
                 await query.message.edit_text(
                     "<b>🖼 Nᴏʀᴍᴀʟ Pᴏsᴛ</b>\n\n"
-                    + CHANNEL_INPUT_PROMPT
+                    "Sᴇɴᴅ ᴛʜᴇ <b>Cʜᴀᴛ ID</b> ᴡʜᴇʀᴇ ʏᴏᴜ ᴡᴀɴᴛ ᴛʜᴇ ᴘᴏsᴛ ᴛᴏ ʙᴇ sᴇɴᴛ.\n\n"
+                    "<i>Example: -1001234567890</i>"
                 )
         return
 
@@ -823,13 +819,16 @@ async def createpost_input(_, message: Message):
     step = session.get("step")
     raw = (message.text or message.caption or "").strip()
 
-    # Target channel — shared resolver: numeric ID, @username, public
-    # t.me link, private/approval invite link (common for both types).
+    # Target Chat ID — common for both post types.
     if step == "chat_id":
         try:
-            chat_id, _resolved_chat = await resolve_channel_input(raw)
-        except ChannelResolutionError as exc:
-            return await message.reply_text(exc.user_message)
+            chat_id = int(raw)
+        except (TypeError, ValueError):
+            return await message.reply_text(
+                "❌ <b>Invalid Chat ID.</b>\n\n"
+                "Send a numeric Chat ID, for example:\n"
+                "<code>-1001234567890</code>"
+            )
 
         ok, reason = await _bot_admin_status(chat_id)
         if not ok:
@@ -937,11 +936,6 @@ async def createpost_input(_, message: Message):
             await message.reply_text(
                 "✅ <b>Hɪᴅᴅᴇɴ Pʀᴇᴠɪᴇᴡ Pᴏsᴛ Cʀᴇᴀᴛᴇᴅ.</b>"
             )
-            # Centralized logger — Create Post activity.
-            with suppress(Exception):
-                await log_createpost_published(
-                    message.from_user, int(session["chat_id"]), "Hidden Preview",
-                )
 
         except Exception as exc:
             await message.reply_text(
@@ -1112,11 +1106,6 @@ async def createpost_input(_, message: Message):
             await message.reply_text(
                 "✅ <b>Pᴏsᴛ Cʀᴇᴀᴛᴇᴅ Sᴜᴄᴄᴇssғᴜʟʟʏ.</b>"
             )
-            # Centralized logger — Create Post activity.
-            with suppress(Exception):
-                await log_createpost_published(
-                    message.from_user, int(session["chat_id"]), "Normal Post",
-                )
 
         except UserResolutionError as exc:
             await message.reply_text(_final_send_resolution_error_text(exc))

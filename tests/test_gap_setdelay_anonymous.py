@@ -104,10 +104,7 @@ class TestReproductions:
         await enable_gap(channel.chat_id)
         await enable_anonymous_filter(channel.chat_id)
         ran = await dispatch(channel.new_real_post(131, at(0)))      # channel identity
-        # Group order: link filter (-40) first, anonymous filter (-30) next
-        # (the banned-words/approval-mode filters at -24/-23 do not run for
-        # a post whose feature is off; setlink/setforward modules may not be
-        # imported in this test module, so assert only the first two).
+        # Group order: link filter (-40) first, anonymous filter (-30) next.
         assert ran[:2] == ["link_blocker_new_channel_post", "anonymous_post_filter"]
         assert not channel.alive(131)
         doc = await settings(channel.chat_id)
@@ -437,12 +434,9 @@ class TestAnonymousPolicy:
         await enable_anonymous_filter(channel.chat_id)
         ran = await dispatch(channel.new_real_post(531, at(0), "/setgap 15m"))
         # Group order: link filter (-40) first, anonymous filter (-30),
-        # the banned-words (-24) / approval-mode (-23) filters (their
-        # features are off, but the handlers still run and match), then
-        # the /setgap command handler (-19) still processes the post.
+        # then the /setgap command handler (-19) still processes the post.
         assert ran[:3] == ["link_blocker_new_channel_post",
-                           "anonymous_post_filter", "bannedwords_new_channel_post"]
-        assert "setgap_handler" in ran
+                           "anonymous_post_filter", "setgap_handler"]
         assert (await settings(channel.chat_id))["gap"] == 900
         assert not channel.alive(531)
 

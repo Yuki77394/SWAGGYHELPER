@@ -621,13 +621,13 @@ class TestPrivateWizard:
         await setlink_mod.setlink_callback(app, query)
         assert user_id not in setlink_mod.SESSIONS
 
-    async def test_invalid_channel_input_reprompts(self, channel):
+    async def test_invalid_channel_id_reprompts(self, channel):
         user_id = 5353
         await setlink_mod.setlink_private_start(app, _private_msg(user_id))
         msg = _private_msg(user_id, text="not-a-number")
         msg.reply_text = AsyncMock()
         await setlink_mod.setlink_channel_input(app, msg)
-        assert "couldn't recognise" in msg.reply_text.await_args.args[0]
+        assert "Invalid Channel ID" in msg.reply_text.await_args.args[0]
         assert user_id in setlink_mod.SESSIONS     # session kept for a retry
 
 

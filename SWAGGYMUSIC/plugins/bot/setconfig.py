@@ -56,20 +56,15 @@ from pyrogram.types import (
 
 from SWAGGYMUSIC import app
 from SWAGGYMUSIC.logging import LOGGER
-from SWAGGYMUSIC.utils.logger import (_format_channel_id,
-                                      _format_channel_title,
-                                      _format_channel_username,
-                                      _format_duration,
-                                      log_setdelay_change,
-                                      log_setgap_change)
+from SWAGGYMUSIC.utils.activity_logger import (_format_channel_id,
+                                               _format_channel_title,
+                                               _format_channel_username,
+                                               _format_duration,
+                                               log_setdelay_change,
+                                               log_setgap_change)
 from SWAGGYMUSIC.utils.database import (delete_settings_if_unused,
                                         set_gap_duration, settings_db)
 from SWAGGYMUSIC.utils.permissions import verify_channel_admin
-from SWAGGYMUSIC.utils.channel_resolution import (
-    CHANNEL_INPUT_PROMPT,
-    ChannelResolutionError,
-    resolve_channel_input,
-)
 
 log = LOGGER(__name__)
 
@@ -201,7 +196,8 @@ async def setgap_private_start(_, message: Message):
 
     await message.reply_text(
         "⚙️ <b>SETGAP CONFIGURATION</b>\n\n"
-        + CHANNEL_INPUT_PROMPT,
+        "Please enter the <b>Channel ID</b> you want to manage.\n\n"
+        "<i>Example: <code>-100123456789</code></i>",
         reply_markup=_cancel_menu("setgap"),
     )
 
@@ -227,7 +223,8 @@ async def setdelay_private_start(_, message: Message):
 
     await message.reply_text(
         "⚙️ <b>SETDELAY CONFIGURATION</b>\n\n"
-        + CHANNEL_INPUT_PROMPT,
+        "Please enter the <b>Channel ID</b> you want to manage.\n\n"
+        "<i>Example: <code>-100123456789</code></i>",
         reply_markup=_cancel_menu("setdelay"),
     )
 
@@ -444,13 +441,16 @@ async def setconfig_input(_, message: Message):
     feature = session.get("feature", "")
     raw = (message.text or message.caption or "").strip()
 
-    # ─── Channel input — shared resolver (ID, @username, t.me link,
-    # private/approval invite link) ────────────────────────────────
+    # ─── Channel ID input ──────────────────────────────────────────
     if step == "channel_id":
         try:
-            channel_id, _resolved_chat = await resolve_channel_input(raw)
-        except ChannelResolutionError as exc:
-            return await message.reply_text(exc.user_message)
+            channel_id = int(raw)
+        except (TypeError, ValueError):
+            return await message.reply_text(
+                "❌ <b>Invalid Channel ID.</b>\n\n"
+                "Send a numeric Channel ID, for example:\n"
+                "<code>-100123456789</code>"
+            )
 
         # ─── Channel-admin verification ─────────────────────────────
         # verify_channel_admin checks:
